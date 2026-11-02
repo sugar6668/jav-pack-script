@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.match115
 // @namespace       JavDB.match115@blc
-// @version         0.0.46
+// @version         0.0.47
 // @author          blc
 // @description     115 网盘匹配
 // @match           https://javdb.com/*
@@ -12,11 +12,18 @@
 // @require         https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/libs/JavPack.Req115.lib.js
 // @require         https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/libs/JavPack.Match115Console.lib.js
 // @require         https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/libs/JavPack.Util.lib.js
+// @resource        pend https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/assets/pend.png
+// @resource        warn https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/assets/warn.png
+// @resource        error https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/assets/error.png
+// @resource        success https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/assets/success.png
 // @connect         115.com
 // @connect         aliyuncs.com
 // @connect         jdbstatic.com
 // @run-at          document-end
 // @grant           GM_xmlhttpRequest
+// @grant           GM_getResourceURL
+// @grant           GM_notification
+// @grant           GM_info
 // @grant           GM_deleteValues
 // @grant           GM_deleteValue
 // @grant           GM_listValues
@@ -28,6 +35,43 @@
 // ==/UserScript==
 
 // Util.upStore();
+
+// BEGIN MATCH115_ARCHIVE_COMPAT
+// Apply the small identifier fix even when Tampermonkey keeps an older @require.
+// Missing safety helpers still fail the archive guard instead of weakening it.
+const installMatchArchiveCodeAliases = (requester) => {
+  if (requester.ARCHIVE_CODE_VERSION === "2026-11-02.1" || typeof requester.archiveCodePattern !== "function") return requester;
+  const originalPattern = requester.archiveCodePattern;
+  requester.archiveCodePattern = function (code) {
+    const luxu = this.archiveText(code).match(/^(?:259[\s._-]*)?LUXU[\s._-]*(\d+)$/);
+    return luxu ? "(?<![A-Z0-9])(?:259[\\s._-]*)?LUXU[\\s._-]*" + luxu[1] + "(?![A-Z0-9])"
+      : originalPattern.call(this, code);
+  };
+  requester.ARCHIVE_CODE_VERSION = "2026-11-02.1";
+  return requester;
+};
+
+// Keep the result visible in the page when system notifications are unavailable.
+const notifyMatchAction = (root, options) => {
+  const { status = "info", msg = options.text || "" } = options;
+  let notice = root.querySelector(".x-match-notice");
+  if (!notice) {
+    notice = document.createElement("div");
+    notice.className = "x-match-notice";
+    notice.style.cssText = "flex-basis:100%;width:100%;padding:6px 8px;box-sizing:border-box;font-size:12px;line-height:1.6;overflow-wrap:anywhere";
+    root.append(notice);
+  }
+  notice.dataset.status = status;
+  notice.setAttribute("role", status === "error" ? "alert" : "status");
+  notice.setAttribute("aria-live", status === "error" ? "assertive" : "polite");
+  notice.style.color = status === "error" ? "#b42318" : status === "warn" ? "#8a4b08" : "#22633d";
+  notice.textContent = msg;
+  try { Grant.notify({ ...options, icon: options.icon === "info" ? "pend" : options.icon }); }
+  catch (error) { console.warn("[JavDB.match115.notify]", error?.message); }
+};
+// END MATCH115_ARCHIVE_COMPAT
+
+installMatchArchiveCodeAliases(Req115);
 
 const TARGET_TXT = "匹配中";
 const TARGET_CLASS = "x-match";
@@ -721,7 +765,7 @@ const getPageDetails = (dom = document) => {
   block.load.addEventListener("click", refresh);
   window.JavPackMatch115Console?.bindActions(block.cont, {
     req115: Req115,
-    grant: Grant,
+    grant: { notify: (options) => notifyMatchAction(block.cont, options) },
     details: codeDetails,
     removeFromCache: (item, action) => {
       const cache = MatchCache.get(code) || [];

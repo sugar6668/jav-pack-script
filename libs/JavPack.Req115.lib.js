@@ -767,6 +767,7 @@ class Req115 extends Drive115 {
 // BEGIN SAFE115_ARCHIVE_V1
 const create115SafeArchive = (Base) => class Safe115Archive extends Base {
   static SAFE_ARCHIVE_VERSION = "2026-10-27.1";
+  static ARCHIVE_CODE_VERSION = "2026-11-02.1";
   static archiveId(value) { return value == null ? "" : String(value); }
   static archiveFailure(message) { return new Error("安全保护：" + message + "，已停止后续操作；未确认的文件和目录保留"); }
   static archiveAck(response, operation) {
@@ -779,6 +780,10 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     const text = this.archiveText(code);
     if (!/^[A-Z0-9\s._-]+$/.test(text) || !/\d/.test(text)) return "";
     const sep = "[\\s._-]*";
+    // JavDB uses LUXU while release filenames also use the 259LUXU product code.
+    // Only this confirmed alias is optional; serial width and both boundaries stay exact.
+    const luxu = text.match(/^(?:259[\s._-]*)?LUXU[\s._-]*(\d+)$/);
+    if (luxu) return "(?<![A-Z0-9])(?:259" + sep + ")?LUXU" + sep + luxu[1] + "(?![A-Z0-9])";
     const parts = text.match(/[A-Z]+|\d+/g) || [];
     const pattern = /^FC2(?:[\s._-]*PPV)?[\s._-]*\d+$/.test(text)
       ? "FC2" + sep + "(?:PPV" + sep + ")?" + parts.at(-1)

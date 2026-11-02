@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.offline115
 // @namespace       JavDB.offline115@blc
-// @version         0.0.14
+// @version         0.0.16
 // @author          blc
 // @description     115 网盘离线
 // @match           https://javdb.com/*
@@ -517,6 +517,7 @@ const checkCrack = (magnets, uncensored) => {
 // BEGIN SAFE115_ARCHIVE_V1
 const create115SafeArchiveFallback = (Base) => class Safe115Archive extends Base {
   static SAFE_ARCHIVE_VERSION = "2026-10-27.1";
+  static ARCHIVE_CODE_VERSION = "2026-11-02.1";
   static archiveId(value) { return value == null ? "" : String(value); }
   static archiveFailure(message) { return new Error("安全保护：" + message + "，已停止后续操作；未确认的文件和目录保留"); }
   static archiveAck(response, operation) {
@@ -529,6 +530,10 @@ const create115SafeArchiveFallback = (Base) => class Safe115Archive extends Base
     const text = this.archiveText(code);
     if (!/^[A-Z0-9\s._-]+$/.test(text) || !/\d/.test(text)) return "";
     const sep = "[\\s._-]*";
+    // JavDB uses LUXU while release filenames also use the 259LUXU product code.
+    // Only this confirmed alias is optional; serial width and both boundaries stay exact.
+    const luxu = text.match(/^(?:259[\s._-]*)?LUXU[\s._-]*(\d+)$/);
+    if (luxu) return "(?<![A-Z0-9])(?:259" + sep + ")?LUXU" + sep + luxu[1] + "(?![A-Z0-9])";
     const parts = text.match(/[A-Z]+|\d+/g) || [];
     const pattern = /^FC2(?:[\s._-]*PPV)?[\s._-]*\d+$/.test(text)
       ? "FC2" + sep + "(?:PPV" + sep + ")?" + parts.at(-1)
@@ -1018,7 +1023,8 @@ const create115SafeArchiveFallback = (Base) => class Safe115Archive extends Base
   }
 };
 // END SAFE115_ARCHIVE_V1
-const ArchiveReq115 = Req115.SAFE_ARCHIVE_VERSION === "2026-10-27.1" ? Req115 : create115SafeArchiveFallback(Req115);
+const ArchiveReq115 = Req115.SAFE_ARCHIVE_VERSION === "2026-10-27.1" && Req115.ARCHIVE_CODE_VERSION === "2026-11-02.1"
+  ? Req115 : create115SafeArchiveFallback(Req115);
 // Apply the longer defaults even when Tampermonkey still caches the older Offline library.
 Offline.defaultVerifyOptions = { ...Offline.defaultVerifyOptions, max: 41, interval: 3000 };
 
@@ -1056,6 +1062,7 @@ const REVIEW_OFFLINE_REQUEST = "JavDB.reviewOffline.request.v2";
 const REVIEW_OFFLINE_RESPONSE = "JavDB.reviewOffline.response.v2";
 const reviewOfflineJobs = new Set();
 const reviewOfflineDetails = new Map();
+let reviewBulkVerifyListener = null;
 
 class ReviewReq115 extends ArchiveReq115 {
   static handleVerify(infoHash, ...args) {
@@ -1088,6 +1095,130 @@ const parseReviewOfflineLink = (raw) => {
   return { url, name, size, zh: Magnet.zhReg.test(source), crack: CRACK_REG.test(source), leaked: LEAK_REG.test(source) };
 };
 
+// The shared inbox is an existing directory. Never create, rename or clean it.
+const reviewBulkPath = (value) => {
+  const parts = String(value || "").trim().replace(/\\/g, "/").split("/").map((part) => part.trim()).filter(Boolean);
+  if (!parts.length || parts.length > 20 || parts.some((part) => part === "." || part === ".." || /[\x00-\x1f]/.test(part))) {
+    throw new Error("请输入 115 网盘中的完整目录路径");
+  }
+  return parts;
+};
+const reviewBulkDirectory = async (value) => {
+  const parts = reviewBulkPath(value);
+  let cid = "0";
+  let ids = ["0"];
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    const folders = [];
+    const seen = new Set();
+    let offset = 0;
+    let count;
+    do {
+      const result = await ArchiveReq115.files(cid, { limit: 1000, offset });
+      const actualPath = result?.path;
+      if ((result?.state !== true && result?.state !== 1) || !Array.isArray(result.data) || !Array.isArray(actualPath)
+        || actualPath.length !== ids.length || actualPath.some((item, position) => ArchiveReq115.archiveId(item.cid ?? item.file_id ?? item.id) !== ids[position])
+        || actualPath.slice(1).some((item, position) => ArchiveReq115.archiveName(item) !== parts[position])
+        || result.count == null || !/^\d+$/.test(String(result.count))) throw new Error("无法验证目录列表，请检查 115 登录状态");
+      const total = Number(result.count);
+      if (total > 200000 || (count != null && count !== total) || offset + result.data.length > total || (!result.data.length && offset < total)) {
+        throw new Error("目录列表不完整或正在变化，请重试");
+      }
+      count = total;
+      for (const item of result.data) {
+        const id = ArchiveReq115.archiveId(item?.fid ?? item?.cid);
+        if (!id || seen.has(id)) throw new Error("目录分页结果重复或缺少 ID，请重试");
+        seen.add(id);
+        if (item.cid != null && !item.fid && ArchiveReq115.archiveName(item) === part) folders.push(item);
+      }
+      offset += result.data.length;
+    } while (offset < count);
+    if (folders.length !== 1) throw new Error(folders.length ? `目录“${part}”不唯一，请检查路径` : `找不到目录“${part}”，请检查路径`);
+    cid = ArchiveReq115.archiveId(folders[0].cid);
+    ids = [...ids, cid];
+    await reviewBulkCheckDirectory({ path: parts.slice(0, index + 1).join("/"), cid, ids });
+  }
+  return { path: parts.join("/"), cid, ids };
+};
+const reviewBulkCheckDirectory = async ({ path, cid, ids } = {}) => {
+  const parts = reviewBulkPath(path);
+  cid = ArchiveReq115.archiveId(cid);
+  if (!cid || cid === "0" || !Array.isArray(ids) || ids.length !== parts.length + 1
+    || ids.some((id) => !ArchiveReq115.archiveId(id)) || ArchiveReq115.archiveId(ids[0]) !== "0"
+    || new Set(ids.map((id) => ArchiveReq115.archiveId(id))).size !== ids.length
+    || ArchiveReq115.archiveId(ids.at(-1)) !== cid) throw new Error("统一离线目录信息无效，请重新读取目录");
+  const result = await ArchiveReq115.files(cid, { limit: 1 });
+  const actual = result?.path;
+  if ((result?.state !== true && result?.state !== 1) || !Array.isArray(actual) || actual.length !== ids.length
+    || actual.some((item, index) => ArchiveReq115.archiveId(item.cid ?? item.file_id ?? item.id) !== ArchiveReq115.archiveId(ids[index]))
+    || actual.slice(1).some((item, index) => ArchiveReq115.archiveName(item) !== parts[index])) {
+    throw new Error("统一离线目录已变化或无法验证，请重新读取目录");
+  }
+  return cid;
+};
+const startReviewBulkVerification = () => {
+  if (!reviewBulkVerifyListener) {
+    reviewBulkVerifyListener = GM_addValueChangeListener(STATUS_KEY, (_name, _old, value) => {
+      if (![VERIFIED, FAILED].includes(value)) return;
+      GM_removeValueChangeListener(reviewBulkVerifyListener);
+      reviewBulkVerifyListener = null;
+      if (value === VERIFIED) Req115.resumeMutations();
+    });
+  }
+  if (GM_getValue(STATUS_KEY) !== PENDING) Verify115.start();
+};
+const submitReviewBulkLink = async (request, onState) => {
+  const link = parseReviewOfflineLink(request.url);
+  let attempted = false;
+  try { return await ArchiveReq115.queueMutation("短评统一离线", async () => {
+    const cid = await reviewBulkCheckDirectory(request.directory);
+    onState?.({ state: "submitting" });
+    attempted = true;
+    let result;
+    try { result = await ArchiveReq115.lixianAddTaskUrl(link.url, cid); }
+    catch (error) { return { status: "unknown", message: `提交结果未确认：${error?.message || "请求中断"}；请在 115 核对` }; }
+    if (result?.state === true || result?.state === 1) {
+      const infoHash = typeof result.info_hash === "string" ? result.info_hash.trim() : "";
+      return { status: "submitted", infoHash, message: infoHash ? "115 已接收，等待下载" : "115 已接收，但未返回任务标识；请在 115 核对" };
+    }
+    if (result?.state !== false && result?.state !== 0) return { status: "unknown", message: "115 未返回明确结果，请在 115 核对" };
+    const message = String(result.error_msg || result.message || "115 未接受此链接");
+    const risk = Number(result.errcode) === 911 || ArchiveReq115.isRiskError({ ...result, message });
+    if (risk) {
+      ArchiveReq115.pauseMutations(message);
+      try { startReviewBulkVerification(); } catch (error) { console.warn("[ReviewBulk.verify]", error?.message); }
+    }
+    return { status: "failed", message, risk };
+  }, { onState }); } catch (error) {
+    if (attempted) return { status: "unknown", message: `提交结果未确认：${error?.message || "请求中断"}；请在 115 核对` };
+    return { status: "failed", message: `未提交：${error?.message || "操作未执行"}`, risk: Boolean(ArchiveReq115.getMutationState().paused) };
+  }
+};
+const reviewBulkStatuses = async (items) => {
+  if (!Array.isArray(items) || items.length > 5000) throw new Error("状态查询参数无效");
+  const wanted = new Set(items.map((item) => String(item.infoHash || "").trim().toLowerCase()).filter(Boolean));
+  if (!wanted.size) return [];
+  const tasks = [];
+  let pageCount = 1;
+  for (let page = 1; page <= Math.min(pageCount, 20); page++) {
+    const response = await ArchiveReq115.lixianTaskLists(page);
+    if ((response?.state !== true && response?.state !== 1) || !Array.isArray(response.tasks)) throw new Error("无法读取 115 离线任务列表");
+    pageCount = Math.max(1, Math.floor(Number(response.page_count) || 1));
+    tasks.push(...response.tasks.filter((task) => wanted.has(String(task?.info_hash || "").trim().toLowerCase())));
+  }
+  if (pageCount > 20) return items.map((item) => ({ key: item.key, status: "unconfirmed" }));
+  return items.map((item) => {
+    const hash = String(item.infoHash || "").trim().toLowerCase();
+    const matching = tasks.filter((task) => String(task.info_hash || "").trim().toLowerCase() === hash
+      && (!task.wp_path_id || String(task.wp_path_id) === String(item.cid)));
+    if (!hash || matching.length !== 1) return { key: item.key, status: "unconfirmed" };
+    const rawStatus = matching[0].status;
+    if (rawStatus == null || String(rawStatus).trim() === "") return { key: item.key, status: "unconfirmed" };
+    const status = Number(rawStatus);
+    return { key: item.key, status: status === 2 ? "complete" : status === -1 ? "failed" : [0, 1].includes(status) ? "running" : "unconfirmed" };
+  });
+};
+
 const getReviewOfflineContext = async (request) => {
   const movieId = String(request.movieId || "");
   const url = new URL(request.movieUrl, location.origin);
@@ -1111,10 +1242,12 @@ const getReviewOfflineContext = async (request) => {
 const initReviewOfflineBridge = () => {
   if (location.hostname !== "javdb.com") return;
   document.documentElement.dataset.javdbReviewOfflineBridge = "2";
+  document.documentElement.dataset.javdbReviewBulkBridge = "1";
   document.addEventListener(REVIEW_OFFLINE_REQUEST, async (event) => {
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
-    if (!request || typeof request.id !== "string" || request.id.length > 128 || !["actions", "submit"].includes(request.type)) return;
+    if (!request || typeof request.id !== "string" || request.id.length > 128
+      || !["actions", "submit", "bulk-resolve", "bulk-submit", "bulk-status", "bulk-verify"].includes(request.type)) return;
     const respond = (kind, data = {}) => document.dispatchEvent(new CustomEvent(REVIEW_OFFLINE_RESPONSE, {
       detail: JSON.stringify({ id: request.id, kind, ...data }),
     }));
@@ -1122,6 +1255,24 @@ const initReviewOfflineBridge = () => {
     let jobKey;
     let ownsJob = false;
     try {
+      if (request.type === "bulk-resolve") {
+        respond("result", { result: await reviewBulkDirectory(request.path) });
+        return;
+      }
+      if (request.type === "bulk-submit") {
+        const result = await submitReviewBulkLink(request, (state) => respond("progress", { state }));
+        respond("result", { result });
+        return;
+      }
+      if (request.type === "bulk-status") {
+        respond("result", { result: await reviewBulkStatuses(request.items) });
+        return;
+      }
+      if (request.type === "bulk-verify") {
+        startReviewBulkVerification();
+        respond("result", { result: { message: "请完成 115 安全验证，然后手动继续提交" } });
+        return;
+      }
       const context = await getReviewOfflineContext(request);
       const { details, actions, config } = context;
       if (request.type === "actions") {

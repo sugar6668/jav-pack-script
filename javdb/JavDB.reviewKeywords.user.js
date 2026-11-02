@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.reviewKeywords
 // @namespace       JavDB.reviewKeywords.local
-// @version         0.5.2
+// @version         0.6.1
 // @description     单片与批量短评筛选，识别 ed2k/magnet 资源，联动 offline115 归档，支持增量缓存和 TXT 导出。
 // @match           https://javdb.com/*
 // @icon            https://javdb.com/favicon.ico
@@ -34,6 +34,9 @@
   const fetchingMovies = new Map();
   const BRIDGE_REQUEST = "JavDB.reviewOffline.request.v2";
   const BRIDGE_RESPONSE = "JavDB.reviewOffline.response.v2";
+  const BULK_HISTORY_KEY = "JavDB.reviewKeywords.bulkHistory.v1";
+  const BULK_PATH_KEY = "JavDB.reviewKeywords.bulkPath.v1";
+  const BULK_DEFAULT_PATH = "115闪推/LTX破解";
   let mainPanel;
   let nextRequestAt = 0;
   let requestQueue = Promise.resolve();
@@ -44,6 +47,10 @@
   const bridgeRequest = (type, movie, data = {}, onProgress) => new Promise((resolve, reject) => {
     if (document.documentElement.dataset.javdbReviewOfflineBridge !== "2") {
       reject(new Error("请更新并启用 JavDB.offline115 0.0.11 或更高版本，并重新打开页面；旧版离线接口已停用"));
+      return;
+    }
+    if (type.startsWith("bulk-") && document.documentElement.dataset.javdbReviewBulkBridge !== "1") {
+      reject(new Error("请更新并启用 JavDB.offline115 0.0.15，然后重新打开页面"));
       return;
     }
     const id = crypto.randomUUID();
@@ -59,14 +66,14 @@
       if (!response || response.id !== id) return;
       if (response.kind === "accepted") {
         clearTimeout(timer);
-        if (type === "actions") timer = setTimeout(() => finish(reject, new Error("读取离线目录超时，请重试")), 45000);
+        if (["actions", "bulk-resolve", "bulk-status", "bulk-verify"].includes(type)) timer = setTimeout(() => finish(reject, new Error("读取 115 信息超时，请重试")), 45000);
       } else if (response.kind === "progress" && response.state) onProgress?.(response.state);
       else if (response.kind === "error") finish(reject, new Error(response.message));
       else if (response.kind === "result") finish(resolve, response.result);
     };
     document.addEventListener(BRIDGE_RESPONSE, listener);
     timer = setTimeout(() => finish(reject, new Error("离线脚本没有响应，请确认两个脚本均已更新并启用")), 5000);
-    document.dispatchEvent(new CustomEvent(BRIDGE_REQUEST, { detail: JSON.stringify({ id, type, movieId: movie.id, movieUrl: movie.url, ...data }) }));
+    document.dispatchEvent(new CustomEvent(BRIDGE_REQUEST, { detail: JSON.stringify({ id, type, movieId: movie?.id, movieUrl: movie?.url, ...data }) }));
   });
   const offlineContext = (movie) => {
     if (!offlineContexts.has(movie.id)) offlineContexts.set(movie.id, { actions: null, selected: null, loading: false, error: "", jobs: new Map(), listeners: new Set() });
@@ -126,6 +133,21 @@
     let selectedMovieId = "";
     let keywordTimer;
     let modalShown = false;
+    let hydrating = false;
+    let hydrateGeneration = 0;
+    let summaryScheduled = false;
+    const cardsById = new Map();
+    let navEntries = new Map();
+    let navOrder = [];
+    let navSelectedId = "";
+    let bulkOpen = false;
+    let bulkRunning = false;
+    let bulkSubmitting = false;
+    let bulkNeedsVerification = false;
+    let bulkStop = false;
+    let bulkCandidates = new Map();
+    let bulkSelected = new Map();
+    let bulkHistory = [];
 
     const element = (tag, className = "", text = "") => {
       const node = document.createElement(tag);
@@ -267,6 +289,11 @@
       record, reviews: ui.exportScope.value === "all" ? record.reviews : matchedReviews(record),
     })).filter(({ reviews }) => reviews.length);
     const updateExportControls = () => {
+      if (hydrating) {
+        ui.exportReviews.disabled = ui.exportLinks.disabled = true;
+        ui.exportCount.textContent = "正在载入缓存…";
+        return;
+      }
       const selected = exportRecords();
       const reviews = selected.flatMap((item) => item.reviews);
       const links = uniqueLinks(reviews);
@@ -294,6 +321,7 @@
       finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000); }
     };
     const exportText = (linksOnly) => {
+      if (hydrating) return;
       const selected = exportRecords();
       const reviews = selected.flatMap((item) => item.reviews);
       const links = uniqueLinks(reviews);
@@ -328,6 +356,217 @@
         downloadText(text, filename);
         ui.exportStatus.textContent = `已生成 ${filename}（${linksOnly ? `${links.length} 个去重资源链接` : `${reviews.length} 条原评论`}）。`;
       } catch (error) { ui.exportStatus.textContent = `导出失败：${error.message}`; }
+    };
+
+    // Bulk submissions are deliberately separate from single-movie archiving.
+    const bulkPath = (value) => String(value || "").trim().replace(/\\/g, "/").split("/").map((part) => part.trim()).filter(Boolean).join("/");
+    const readBulkHistory = () => {
+      const value = GM_getValue(BULK_HISTORY_KEY, []);
+      if (!Array.isArray(value)) throw new Error("无法读取统一离线记录");
+      return value.filter((item) => item && typeof item.key === "string" && typeof item.path === "string");
+    };
+    const saveBulkHistory = () => { GM_setValue(BULK_HISTORY_KEY, bulkHistory); };
+    const collectBulkCandidates = () => {
+      const result = new Map();
+      records.forEach((record) => matchedReviews(record).forEach((review) => review.downloadLinks.forEach((link) => {
+        if (!result.has(link.key)) result.set(link.key, { ...link, movies: [] });
+        const movies = result.get(link.key).movies;
+        if (!movies.some((movie) => movie.id === record.movie.id)) movies.push({ ...record.movie });
+      })));
+      return result;
+    };
+    const bulkItems = () => {
+      const path = bulkPath(ui.bulkPath.value);
+      const entries = new Map([...bulkCandidates].map(([key, item]) => [key, { ...item, fromFilter: true }]));
+      bulkHistory.filter((job) => job.path === path).forEach((job) => {
+        if (!entries.has(job.key)) entries.set(job.key, { key: job.key, url: job.url, kind: job.kind, name: job.name, movies: job.movies || [] });
+        entries.get(job.key).job = job;
+      });
+      return [...entries.values()];
+    };
+    const bulkEligible = (item) => !item.job || ["queued", "failed", "retry"].includes(item.job.status);
+    const bulkChecked = (item) => bulkEligible(item) && (bulkSelected.has(item.key) ? bulkSelected.get(item.key)
+      : item.job?.status === "failed" ? false : Boolean(item.fromFilter));
+    const bulkLabels = { queued: "待提交", submitting: "提交中 / 待确认", submitted: "已提交", running: "115 下载中", complete: "115 显示完成", failed: "失败，可勾选重试", retry: "已核对，可重试", unknown: "待核对" };
+    const renderBulk = () => {
+      if (!ui?.bulkList) return;
+      const items = bulkItems();
+      const chosen = items.filter(bulkChecked).length;
+      ui.bulkCount.textContent = `共 ${items.length} 个资源 · 已选择 ${chosen} 个`;
+      ui.bulkStart.disabled = bulkRunning || hydrating || !chosen;
+      ui.bulkStop.disabled = !bulkSubmitting || bulkStop;
+      ui.bulkStop.hidden = !bulkSubmitting;
+      ui.bulkVerify.hidden = !bulkNeedsVerification;
+      ui.bulkVerify.disabled = bulkRunning;
+      ui.bulkSync.disabled = ui.bulkAll.disabled = ui.bulkNone.disabled = ui.bulkPath.disabled = ui.bulkRefresh.disabled = ui.bulkExport.disabled = bulkRunning || hydrating;
+      ui.bulkList.replaceChildren();
+      for (const item of items) {
+        const row = element("div", "rk-bulk-item");
+        const check = element("input");
+        check.type = "checkbox";
+        check.checked = bulkChecked(item);
+        check.disabled = bulkRunning || hydrating || !bulkEligible(item);
+        check.setAttribute("aria-label", `选择 ${item.name || item.key}`);
+        check.addEventListener("change", () => { bulkSelected.set(item.key, check.checked); renderBulk(); });
+        const info = element("span", "rk-bulk-item-info");
+        const title = element("span", "rk-bulk-item-title", item.name || item.key);
+        title.title = item.name || item.key;
+        const movies = (item.movies || []).map((movie) => movie.title || movie.id).join("、");
+        const subtitle = element("span", "rk-bulk-item-meta", `${item.kind?.toUpperCase() || "资源"} · ${movies || "影片信息未记录"}${item.fromFilter ? "" : " · 历史记录"}`);
+        const state = element("span", "rk-bulk-item-state", item.job ? bulkLabels[item.job.status] || "待核对" : "待提交");
+        state.title = item.job?.message || "";
+        info.append(title, subtitle);
+        row.append(check, info, state);
+        if (["unknown", "submitting"].includes(item.job?.status)) {
+          const reset = element("button", "btn small rk-bulk-reconcile", "确认未提交");
+          reset.type = "button";
+          reset.disabled = bulkRunning;
+          reset.addEventListener("click", () => { void reconcileBulk(item.job); });
+          row.append(reset);
+        }
+        if (item.job?.message) {
+          const message = element("span", "rk-bulk-item-message", item.job.message);
+          row.append(message);
+        }
+        ui.bulkList.append(row);
+      }
+      if (!items.length) ui.bulkList.append(element("p", "rk-bulk-empty", "当前筛选结果中没有资源链接。"));
+    };
+    const syncBulkCandidates = () => {
+      if (hydrating) return;
+      bulkCandidates = collectBulkCandidates();
+      bulkHistory = readBulkHistory();
+      ui.bulkNote.textContent = activeRun ? "已载入目前已读取的筛选结果；获取结束后可再次载入。" : "已载入当前筛选结果中的资源；历史任务也会保留在列表中。";
+      renderBulk();
+    };
+    const bulkLock = async (callback) => {
+      if (!navigator.locks?.request) throw new Error("当前浏览器不支持多标签页任务锁，无法安全批量提交");
+      return navigator.locks.request("JavDB.reviewKeywords.bulk.v1", { ifAvailable: true }, async (lock) => {
+        if (!lock) throw new Error("另一个页面正在处理统一离线，请稍后再试");
+        return callback();
+      });
+    };
+    const recoverBulkSubmissions = () => {
+      bulkHistory.forEach((job) => {
+        if (job.status === "submitting") {
+          job.status = "unknown";
+          job.message = "上次提交时页面中断，请先在 115 核对；不会自动重复提交";
+        }
+      });
+    };
+    const startBulk = async () => {
+      if (bulkRunning || hydrating) return;
+      const chosen = bulkItems().filter(bulkChecked);
+      if (!chosen.length) return;
+      const path = bulkPath(ui.bulkPath.value);
+      if (!path) { ui.bulkNote.textContent = "请填写 115 网盘目录。"; return; }
+      bulkRunning = true;
+      bulkSubmitting = true;
+      bulkStop = false;
+      renderBulk();
+      try {
+        await bulkLock(async () => {
+          bulkHistory = readBulkHistory();
+          recoverBulkSubmissions();
+          saveBulkHistory();
+          ui.bulkNote.textContent = "正在核对目标目录…";
+          const directory = await bridgeRequest("bulk-resolve", null, { path });
+          const ready = [];
+          for (const item of chosen) {
+            let job = bulkHistory.find((entry) => entry.path === path && entry.key === item.key);
+            if (job && !["queued", "failed", "retry"].includes(job.status)) continue;
+            if (!job) { job = { key: item.key, path }; bulkHistory.push(job); }
+            Object.assign(job, { url: item.url, kind: item.kind, name: item.name, movies: item.movies, directory, cid: directory.cid,
+              status: "queued", message: "等待提交", infoHash: "", updatedAt: Date.now() });
+            ready.push(job);
+          }
+          saveBulkHistory();
+          for (const job of ready) {
+            if (bulkStop) break;
+            job.status = "submitting";
+            job.message = "正在排队提交；关闭页面后请先核对结果";
+            job.updatedAt = Date.now();
+            saveBulkHistory();
+            renderBulk();
+            let result;
+            try {
+              result = await bridgeRequest("bulk-submit", null, { url: job.url, directory }, (state) => {
+                if (state.state === "submitting") { job.message = "正在向 115 提交"; renderBulk(); }
+              });
+            } catch (error) { result = { status: "unknown", message: `提交结果未确认：${error.message}；请在 115 核对` }; }
+            job.status = ["submitted", "failed", "unknown"].includes(result.status) ? result.status : "unknown";
+            job.infoHash = result.infoHash || "";
+            job.message = result.message || "提交结果未确认，请在 115 核对";
+            job.updatedAt = Date.now();
+            bulkSelected.set(job.key, false);
+            saveBulkHistory();
+            renderBulk();
+            if (result.risk) { bulkNeedsVerification = true; bulkStop = true; ui.bulkNote.textContent = "115 要求安全验证；完成验证后，可勾选失败任务继续。"; break; }
+            if (result.status === "submitted") bulkNeedsVerification = false;
+            if (job.status === "unknown") { bulkStop = true; ui.bulkNote.textContent = "有任务的提交结果未确认，已暂停；请先在 115 核对。"; break; }
+          }
+          if (!bulkStop) ui.bulkNote.textContent = "本轮提交结束。已提交不等于下载完成，可刷新 115 任务状态。";
+          else if (!ui.bulkNote.textContent.includes("验证") && !ui.bulkNote.textContent.includes("未确认")) ui.bulkNote.textContent = "已停止继续提交，已提交的任务仍由 115 处理。";
+        });
+      } catch (error) { ui.bulkNote.textContent = error.message || "统一离线失败"; }
+      finally { bulkRunning = false; bulkSubmitting = false; renderBulk(); }
+    };
+    const refreshBulk = async () => {
+      if (bulkRunning) return;
+      const path = bulkPath(ui.bulkPath.value);
+      bulkRunning = true;
+      renderBulk();
+      try {
+        await bulkLock(async () => {
+          bulkHistory = readBulkHistory();
+          recoverBulkSubmissions();
+          const jobs = bulkHistory.filter((job) => job.path === path && job.infoHash && ["submitted", "running", "unknown"].includes(job.status));
+          if (!jobs.length) { saveBulkHistory(); ui.bulkNote.textContent = "没有可按任务标识查询的记录；无标识的任务请到 115 核对。"; return; }
+          const statuses = await bridgeRequest("bulk-status", null, { items: jobs.map((job) => ({ key: job.key, infoHash: job.infoHash, cid: job.cid })) });
+          for (const status of statuses) {
+            const job = jobs.find((item) => item.key === status.key);
+            if (!job || !["running", "complete", "failed"].includes(status.status)) continue;
+            job.status = status.status;
+            job.message = status.status === "complete" ? "115 任务列表显示已完成" : status.status === "failed" ? "115 任务列表显示失败" : "115 任务列表显示下载中";
+            job.updatedAt = Date.now();
+          }
+          saveBulkHistory();
+          ui.bulkNote.textContent = "已查询 115 任务列表；没有可靠匹配的记录保留原状态。";
+        });
+      } catch (error) { ui.bulkNote.textContent = error.message || "状态查询失败"; }
+      finally { bulkRunning = false; renderBulk(); }
+    };
+    const reconcileBulk = async (selected) => {
+      if (bulkRunning || !window.confirm("请先在 115 离线任务中核对。确认该资源没有提交成功，并允许重新提交吗？")) return;
+      bulkRunning = true;
+      renderBulk();
+      try {
+        await bulkLock(async () => {
+          bulkHistory = readBulkHistory();
+          recoverBulkSubmissions();
+          const job = bulkHistory.find((item) => item.path === selected.path && item.key === selected.key);
+          if (!job || job.status !== "unknown") throw new Error("此任务状态已变化，请刷新后核对");
+          job.status = "retry";
+          job.message = "已手动确认未提交，可重新提交";
+          job.updatedAt = Date.now();
+          bulkSelected.set(job.key, true);
+          saveBulkHistory();
+          ui.bulkNote.textContent = "已解除该资源的重复提交保护；点击开始离线后才会重新提交。";
+        });
+      } catch (error) { ui.bulkNote.textContent = error.message || "更新任务状态失败"; }
+      finally { bulkRunning = false; renderBulk(); }
+    };
+    const exportBulkHistory = () => {
+      try {
+        const jobs = readBulkHistory().filter((job) => job.path === bulkPath(ui.bulkPath.value));
+        if (!jobs.length) { ui.bulkNote.textContent = "当前目录还没有提交记录。"; return; }
+        const lines = ["JavDB 短评统一离线记录", `目录：${bulkPath(ui.bulkPath.value)}`, `导出时间：${new Date().toLocaleString()}`, ""];
+        jobs.forEach((job, index) => lines.push(`${index + 1}. ${(job.movies || []).map((movie) => movie.title || movie.id).join("、")}`,
+          `影片地址：${(job.movies || []).map((movie) => movie.url).filter(Boolean).join("  ")}`, `资源：${job.name || ""}`, `链接：${job.url}`,
+          `状态：${bulkLabels[job.status] || "待核对"}；${job.message || ""}`, `115 任务标识：${job.infoHash || "未返回"}`, ""));
+        downloadText(lines.join("\n"), `JavDB_统一离线记录_${Date.now()}.txt`);
+        ui.bulkNote.textContent = `已导出 ${jobs.length} 条任务记录。`;
+      } catch (error) { ui.bulkNote.textContent = `导出失败：${error.message}`; }
     };
 
     const delay = (ms, signal) => new Promise((resolve, reject) => {
@@ -451,13 +690,21 @@
       button.disabled = false;
       button.dataset.movieId = movie.id;
     };
-    const updateListInfo = () => {
-      const movies = currentMovies();
+    const updateListInfo = (movies = currentMovies()) => {
       const settings = readSettings();
       const fresh = movies.filter((movie) => cacheIsFresh(loadCache(movie.id), settings)).length;
       ui.listInfo.textContent = "已加载 " + movies.length + " 部 · 可复用 " + fresh + " 部";
-      renderMovieNav();
+      if (panel?.open && !hydrating) renderMovieNav(movies);
       ui.cacheWarning.textContent = cacheWarning;
+    };
+    const scheduleSummaryRefresh = () => {
+      if (summaryScheduled) return;
+      summaryScheduled = true;
+      requestAnimationFrame(() => {
+        summaryScheduled = false;
+        if (!panel?.open || hydrating) return;
+        updateExportControls();
+      });
     };
 
     const highlight = (text, keywords) => {
@@ -474,38 +721,68 @@
       return fragment;
     };
 
-    const renderMovieNav = () => {
+    const updateNavEntry = (entry, movie, settings = readSettings()) => {
+      entry.movie = movie;
+      const record = records.get(movie.id);
+      const cache = loadCache(movie.id);
+      const status = fetchingMovies.has(movie.id) ? { state: "loading", text: "获取中" } : cacheState(cache, settings);
+      const hitText = record ? (record.matchCount || 0) + " 条命中" : "待筛选";
+      const dateText = cache?.checkedAt ? new Date(cache.checkedAt).toLocaleString() : "尚未有效获取";
+      const badgeClass = "badge " + (status.state === "complete" ? "done" : status.state === "loading" ? "fetching" : status.state === "new" ? "new" : "partial");
+      if (entry.title.textContent !== movie.title) entry.title.textContent = movie.title;
+      if (entry.hits.textContent !== hitText) entry.hits.textContent = hitText;
+      if (entry.date.textContent !== dateText) entry.date.textContent = dateText;
+      if (entry.badge.className !== badgeClass) entry.badge.className = badgeClass;
+      if (entry.badge.textContent !== status.text) entry.badge.textContent = status.text;
+      const pressed = String(selectedMovieId === movie.id);
+      if (entry.button.getAttribute("aria-pressed") !== pressed) entry.button.setAttribute("aria-pressed", pressed);
+    };
+    const makeNavEntry = (movie) => {
+      const button = element("button", "movie-option");
+      button.type = "button";
+      button.dataset.movieId = movie.id;
+      const thumb = element("span", "film-thumb");
+      thumb.style.setProperty("--cover-a", "#8da9c2");
+      thumb.style.setProperty("--cover-b", "#577c9b");
+      thumb.append(icon("film"));
+      const body = element("span", "movie-option-body");
+      const row = element("span", "movie-option-top");
+      const title = element("span", "movie-code");
+      const hits = element("span", "hit-count");
+      const date = element("span", "movie-name");
+      const badge = element("span", "badge");
+      row.append(title, hits);
+      body.append(row, date, badge);
+      button.append(thumb, body);
+      const entry = { movie, button, title, hits, date, badge };
+      button.addEventListener("click", () => {
+        const current = entry.movie;
+        selectedMovieId = current.id;
+        if (!records.has(current.id)) records.set(current.id, recordFromCache(current, parseKeywords(ui.keywords.value), ui.mode.value));
+        renderRecord(records.get(current.id));
+        ui.results.scrollTop = 0;
+        entry.button.focus({ preventScroll: true });
+      });
+      return entry;
+    };
+    const renderMovieNav = (list = currentMovies()) => {
       if (!ui?.movieNav) return;
       const top = ui.movieNav.scrollTop, left = ui.movieNav.scrollLeft;
-      const list = currentMovies();
       ui.movieCount.textContent = list.length + " 部";
-      ui.movieNav.replaceChildren();
+      const sameOrder = list.length === navOrder.length && list.every((movie, index) => movie.id === navOrder[index]);
+      const nextEntries = new Map();
+      const fragment = sameOrder ? null : document.createDocumentFragment();
+      const settings = readSettings();
       for (const movie of list) {
-        const record = records.get(movie.id);
-        const status = fetchingMovies.has(movie.id) ? { state: "loading", text: "获取中" } : cacheState(loadCache(movie.id), readSettings());
-        const button = element("button", "movie-option");
-        button.type = "button";
-        button.dataset.movieId = movie.id;
-        button.setAttribute("aria-pressed", String(selectedMovieId === movie.id));
-        const thumb = element("span", "film-thumb");
-        thumb.style.setProperty("--cover-a", "#8da9c2");
-        thumb.style.setProperty("--cover-b", "#577c9b");
-        thumb.append(icon("film"));
-        const body = element("span", "movie-option-body");
-        const row = element("span", "movie-option-top");
-        row.append(element("span", "movie-code", movie.title), element("span", "hit-count", record ? (record.matchCount || 0) + " 条命中" : "待筛选"));
-        const badge = element("span", "badge " + (status.state === "complete" ? "done" : status.state === "loading" ? "fetching" : status.state === "new" ? "new" : "partial"), status.text);
-        body.append(row, element("span", "movie-name", loadCache(movie.id)?.checkedAt ? new Date(loadCache(movie.id).checkedAt).toLocaleString() : "尚未有效获取"), badge);
-        button.append(thumb, body);
-        button.addEventListener("click", () => {
-          selectedMovieId = movie.id;
-          if (!records.has(movie.id)) records.set(movie.id, recordFromCache(movie, parseKeywords(ui.keywords.value), ui.mode.value));
-          renderRecord(records.get(movie.id));
-          ui.results.scrollTop = 0;
-          ui.movieNav.querySelector('[data-movie-id="' + movie.id + '"]')?.focus({ preventScroll: true });
-        });
-        ui.movieNav.append(button);
+        const entry = navEntries.get(movie.id) || makeNavEntry(movie);
+        updateNavEntry(entry, movie, settings);
+        nextEntries.set(movie.id, entry);
+        fragment?.append(entry.button);
       }
+      if (fragment) ui.movieNav.replaceChildren(fragment);
+      navEntries = nextEntries;
+      navOrder = list.map((movie) => movie.id);
+      navSelectedId = selectedMovieId;
       ui.movieNav.scrollTop = top;
       ui.movieNav.scrollLeft = left;
     };
@@ -595,16 +872,21 @@
       }
       return group;
     };
-    const renderRecord = (record) => {
+    const renderRecord = (record, { refresh = true } = {}) => {
       const { movie, reviews, keywords } = record;
       const matched = matchedReviews(record);
       record.matchCount = matched.length;
       if (!selectedMovieId) selectedMovieId = movie.id;
-      renderMovieNav();
-      if (!singleMovie) document.querySelectorAll(CARD_SELECTOR).forEach((card) => {
-        if (card.querySelector(".rk-card-button")?.dataset.movieId === movie.id) updateCardStatus(card, movie);
-      });
-      updateExportControls();
+      if (refresh) {
+        for (const id of new Set([navSelectedId, selectedMovieId, movie.id])) {
+          const entry = navEntries.get(id);
+          if (entry) updateNavEntry(entry, entry.movie);
+        }
+        navSelectedId = selectedMovieId;
+        if (!singleMovie) (cardsById.get(movie.id) || []).forEach((card) => updateCardStatus(card, movie));
+        scheduleSummaryRefresh();
+      }
+      if (!panel?.open) return;
       if (selectedMovieId !== movie.id) return;
       const heading = element("div", "detail-heading");
       const title = element("div");
@@ -740,7 +1022,7 @@
         : "跟随中，等待滚动加载新影片；关闭窗口可继续浏览，点击“停止”结束。 ");
       ui.status.textContent = `${state} 已处理 ${session.finished} / ${session.seen.size} 部，复用缓存 ${session.cached} 部，新增 ${session.newCount} 条，命中 ${hits} 部 / ${comments} 条，失败 ${session.failed} 部。`;
       if (trigger) trigger.textContent = ending ? "短评关键词" : session.processing ? `短评关键词 (${session.finished}/${session.seen.size})` : "短评关键词 · 跟随中";
-      updateListInfo();
+      scheduleSummaryRefresh();
     };
     const finishRun = (session, ending) => {
       if (activeRun !== session) return;
@@ -764,6 +1046,7 @@
             session.finished++;
             record.note = `复用缓存（${new Date(record.checkedAt).toLocaleString()}）：${loadCache(movie.id).note}`;
             renderRecord(record);
+            if (session.cached % 20 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
             continue;
           }
           record.error = false;
@@ -831,29 +1114,73 @@
       ui.routeContainer.replaceChildren();
       ui.routeContainer.hidden = true;
     };
+    const setHydrating = (busy) => {
+      hydrating = busy;
+      ui.start.disabled = ui.force.disabled = ui.local.disabled = busy;
+      ui.bulkOpen.disabled = busy && !bulkOpen;
+      ui.movieNav.inert = busy;
+      ui.movieNav.setAttribute("aria-busy", String(busy));
+      if (busy) updateExportControls();
+      if (bulkOpen) renderBulk();
+    };
     const hydrateCache = () => {
       if (activeRun) return;
-      const keywords = parseKeywords(ui.keywords.value);
-      const movies = currentMovies();
-      const previousSelection = selectedMovieId;
-      clearRecords();
-      if (movies.some((movie) => movie.id === previousSelection && loadCache(movie.id))) selectedMovieId = previousSelection;
-      ui.results.replaceChildren();
-      ui.exportStatus.textContent = "";
-      if (keywords.length || ui.view.value !== "keywords") movies.forEach((movie) => {
-        if (!loadCache(movie.id)) return;
-        const record = recordFromCache(movie, keywords, ui.mode.value);
-        records.set(movie.id, record);
-        renderRecord(record);
+      const generation = ++hydrateGeneration;
+      setHydrating(true);
+      ui.status.textContent = "正在载入本地缓存…";
+      const scheduleChunk = (work) => setTimeout(() => {
+        if (generation !== hydrateGeneration || activeRun) return;
+        try { work(); }
+        catch (error) {
+          setHydrating(false);
+          ui.status.textContent = `缓存载入失败：${error?.message || "未知错误"}；可以重试，已载入的结果仍可使用。`;
+          try { updateExportControls(); updateListInfo(); } catch (_) { /* Keep the error visible. */ }
+        }
+      }, 0);
+      // Yield before reading caches so the dialog opens even on large lists.
+      scheduleChunk(() => {
+        const settings = readSettings();
+        const keywords = parseKeywords(settings.keywords);
+        const movies = currentMovies();
+        const previousSelection = selectedMovieId;
+        clearRecords();
+        if (movies.some((movie) => movie.id === previousSelection && loadCache(movie.id))) selectedMovieId = previousSelection;
+        ui.results.replaceChildren();
+        ui.exportStatus.textContent = "";
+        let index = 0;
+        const step = () => {
+          if (generation !== hydrateGeneration || activeRun) return;
+          const start = performance.now();
+          let processed = 0;
+          while (index < movies.length && processed < 40 && performance.now() - start < 8) {
+            const movie = movies[index++];
+            processed++;
+            if ((!keywords.length && settings.view === "keywords") || !loadCache(movie.id)) continue;
+            const record = recordFromCache(movie, keywords, settings.mode);
+            record.matchCount = matchedReviews(record).length;
+            records.set(movie.id, record);
+            if (!selectedMovieId) selectedMovieId = movie.id;
+          }
+          if (index < movies.length) {
+            ui.status.textContent = `正在载入本地缓存 ${index} / ${movies.length} 部…`;
+            scheduleChunk(step);
+            return;
+          }
+          setHydrating(false);
+          const selected = records.get(selectedMovieId);
+          if (selected) renderRecord(selected, { refresh: false });
+          ui.caption.textContent = settings.view === "links" ? "资源链接模式：显示含有效 ed2k 或 magnet 链接的评论，无需填写关键词。"
+            : settings.view === "all" ? "显示全部已读评论。" : keywords.length ? `当前关键词：${keywords.join("、")}（${settings.mode === "all" ? "包含所有词" : "包含任意词"}）；缓存可直接重筛。` : "";
+          ui.status.textContent = `已载入${singleMovie ? "本片" : "当前列表"} ${records.size} 部影片的缓存，未发送短评请求。`;
+          updateExportControls();
+          updateListInfo();
+        };
+        step();
       });
-      ui.caption.textContent = ui.view.value === "links" ? "资源链接模式：显示含有效 ed2k 或 magnet 链接的评论，无需填写关键词。"
-        : ui.view.value === "all" ? "显示全部已读评论。" : keywords.length ? `当前关键词：${keywords.join("、")}（${ui.mode.value === "all" ? "包含所有词" : "包含任意词"}）；缓存可直接重筛。` : "";
-      ui.status.textContent = `已载入${singleMovie ? "本片" : "当前列表"} ${records.size} 部影片的缓存，未发送短评请求。`;
-      updateExportControls();
-      updateListInfo();
     };
     const run = (movies, { force = false, single = false } = {}) => {
       if (activeRun) return;
+      if (hydrating) { hydrateGeneration++; setHydrating(false); updateExportControls(); }
       const keywords = parseKeywords(ui.keywords.value);
       if (!keywords.length && ui.view.value === "keywords") {
         ui.status.textContent = "请先填写要查找的关键词，再点击批量或卡片按钮。";
@@ -898,7 +1225,6 @@
       if (!panel || panel.open) return;
       if (!activeRun) {
         if (!cacheWriteFailed && ![...controllers].some((item) => item.isBusy())) cacheMemo.clear();
-        hydrateCache();
       }
       returnFocus = document.activeElement;
       oldOverflow = document.documentElement.style.overflow;
@@ -907,6 +1233,13 @@
       panel.showModal();
       trigger?.setAttribute("aria-expanded", "true");
       panel.querySelector(".rk-close").focus();
+      if (!activeRun) hydrateCache();
+      else {
+        const selected = records.get(selectedMovieId);
+        if (selected) renderRecord(selected, { refresh: false });
+        updateExportControls();
+        updateListInfo();
+      }
     };
     const ensureTrigger = () => {
       if (singleMovie) return;
@@ -955,7 +1288,7 @@
             <button type="button" class="btn quiet icon-only rk-close" aria-label="关闭短评关键词窗口" title="关闭（Esc）" data-rk-icon="close"></button>
           </header>
           <div class="filter-toolbar rk-form">
-            <label class="keyword-field"><span data-rk-icon="search"></span><span class="sr-only">短评关键词，逗号、分号或换行分隔</span><textarea class="rk-keywords" rows="1" maxlength="4000" placeholder="输入关键词，多个词用逗号分隔"></textarea></label>
+            <label class="keyword-field"><span data-rk-icon="search"></span><span class="sr-only">短评关键词，逗号、分号或换行分隔</span><textarea class="rk-keywords" rows="1" maxlength="4000" placeholder="如 LTX，新模型；匹配方式见设置"></textarea></label>
             <div class="toolbar-controls">
               <div class="view-tabs" role="tablist" aria-label="短评显示方式"><button type="button" role="tab" data-view="keywords">关键词</button><button type="button" role="tab" data-view="links">资源链接</button><button type="button" role="tab" data-view="all">全部</button></div>
               <select class="rk-view" hidden><option value="keywords">关键词筛选结果</option><option value="links">含 ed2k / magnet 链接</option><option value="all">全部已读评论</option></select>
@@ -969,7 +1302,7 @@
                   <label class="setting-row"><span>缓存更新间隔</span><select class="rk-refresh-age"><option value="0">每次检查</option><option value="6">6 小时</option><option value="24">24 小时</option><option value="72">3 天</option><option value="168">7 天</option></select></label>
                   <label class="setting-check rk-follow-label"><input type="checkbox" class="rk-follow" checked><span>跟随滚动加载的新影片</span></label>
                   <div class="menu-divider"></div><button type="button" class="btn quiet menu-action rk-local">仅重筛缓存</button><button type="button" class="btn quiet menu-action rk-force">强制更新列表</button>
-                  <p class="setting-note">按原文字面匹配，每页最多 100 条；历史评论按 ID 合并保留。</p><p class="setting-note rk-scope"></p>
+                  <p class="setting-note">多个词用逗号、分号或换行分隔。“包含任意词”命中其中一个即可；按原文字面匹配，不区分大小写。</p><p class="setting-note rk-scope"></p>
                 </div>
               </div>
             </div>
@@ -980,9 +1313,17 @@
             <aside class="movie-sidebar" aria-label="影片筛选结果"><div class="sidebar-heading">当前列表<span class="rk-movie-count"></span></div><div class="rk-movie-nav"></div></aside>
             <section class="detail-pane" aria-label="所选影片短评"><div class="rk-movie-header"></div><div class="rk-route-container" hidden></div><div class="comment-scroll rk-results" tabindex="0" role="region" aria-label="短评筛选结果"></div></section>
           </div>
+          <section class="rk-bulk-pane" aria-label="统一离线任务" hidden>
+            <div class="rk-bulk-heading"><strong>统一离线</strong><span>当前筛选结果 · 提交后由 115 下载</span></div>
+            <label class="rk-bulk-destination"><span>115 目录</span><input class="rk-bulk-path" type="text" maxlength="500" placeholder="输入网盘内的完整路径"></label>
+            <div class="rk-bulk-toolbar"><span class="rk-bulk-count"></span><button type="button" class="btn small rk-bulk-sync">载入当前筛选</button><button type="button" class="btn small rk-bulk-all">全选待提交</button><button type="button" class="btn small rk-bulk-none">取消选择</button></div>
+            <p class="rk-bulk-note" role="status"></p><div class="rk-bulk-list" tabindex="0"></div>
+            <div class="rk-bulk-actions"><button type="button" class="btn primary rk-bulk-start">开始离线</button><button type="button" class="btn rk-bulk-stop" hidden>停止提交</button><button type="button" class="btn rk-bulk-verify" hidden>重新验证 115</button><button type="button" class="btn rk-bulk-refresh">刷新任务状态</button><button type="button" class="btn rk-bulk-export">导出任务记录</button></div>
+          </section>
           <footer class="panel-footer"><div class="footer-status"><span data-rk-icon="shield"></span><span class="rk-export-count"></span><span class="rk-export-status" role="status"></span></div><div class="footer-actions">
             <label><span class="sr-only">TXT 导出范围</span><select class="rk-export-scope"><option value="matched">当前筛选结果</option><option value="all">全部已读评论</option></select></label>
             <div class="export-anchor"><button type="button" class="btn rk-export-toggle" aria-expanded="false">导出 TXT</button><div class="menu export-menu rk-export-menu" hidden><button type="button" class="export-item rk-export-reviews" disabled>导出原评论 TXT</button><button type="button" class="export-item rk-export-links" disabled>仅导出资源链接 TXT</button></div></div>
+            <button type="button" class="btn offline rk-bulk-open">统一离线</button>
           </div></footer>
         </div>
       `;
@@ -996,6 +1337,10 @@
         exportCount: panel.querySelector(".rk-export-count"), exportStatus: panel.querySelector(".rk-export-status"),
         movieNav: panel.querySelector(".rk-movie-nav"), movieCount: panel.querySelector(".rk-movie-count"), movieHeader: panel.querySelector(".rk-movie-header"),
         routeContainer: panel.querySelector(".rk-route-container"),
+        workbench: panel.querySelector(".workbench"), bulkPane: panel.querySelector(".rk-bulk-pane"), bulkOpen: panel.querySelector(".rk-bulk-open"),
+        bulkPath: panel.querySelector(".rk-bulk-path"), bulkCount: panel.querySelector(".rk-bulk-count"), bulkNote: panel.querySelector(".rk-bulk-note"), bulkList: panel.querySelector(".rk-bulk-list"),
+        bulkSync: panel.querySelector(".rk-bulk-sync"), bulkAll: panel.querySelector(".rk-bulk-all"), bulkNone: panel.querySelector(".rk-bulk-none"),
+        bulkStart: panel.querySelector(".rk-bulk-start"), bulkStop: panel.querySelector(".rk-bulk-stop"), bulkVerify: panel.querySelector(".rk-bulk-verify"), bulkRefresh: panel.querySelector(".rk-bulk-refresh"), bulkExport: panel.querySelector(".rk-bulk-export"),
       };
       panel.querySelectorAll("[data-rk-icon]").forEach((node) => node.append(icon(node.dataset.rkIcon)));
       ui.start.prepend(icon("refresh")); ui.stop.prepend(icon("stop"));
@@ -1040,11 +1385,44 @@
         : "仅处理已加载且未隐藏的影片；开启跟随后，新加载的影片会自动入队。关闭窗口后继续滚动即可，“停止”结束本次跟随。";
       ui.start.addEventListener("click", () => run(currentMovies()));
       ui.force.addEventListener("click", () => { closeMenus(); run(currentMovies(), { force: true }); });
-      ui.local.addEventListener("click", () => { closeMenus(); hydrateCache(); ui.status.textContent = "已使用本地缓存重新筛选，没有发送短评请求。"; });
+      ui.local.addEventListener("click", () => { closeMenus(); hydrateCache(); });
       ui.stop.addEventListener("click", stopRun);
       ui.exportScope.addEventListener("change", updateExportControls);
       ui.exportReviews.addEventListener("click", () => { closeMenus(); exportText(false); });
       ui.exportLinks.addEventListener("click", () => { closeMenus(); exportText(true); });
+      ui.bulkOpen.hidden = Boolean(singleMovie || detailId);
+      const savedBulkPath = GM_getValue(BULK_PATH_KEY, BULK_DEFAULT_PATH);
+      ui.bulkPath.value = typeof savedBulkPath === "string" ? savedBulkPath : BULK_DEFAULT_PATH;
+      ui.bulkOpen.addEventListener("click", () => {
+        closeMenus();
+        bulkOpen = !bulkOpen;
+        ui.workbench.hidden = bulkOpen;
+        ui.bulkPane.hidden = !bulkOpen;
+        ui.bulkOpen.textContent = bulkOpen ? "返回筛选" : "统一离线";
+        if (bulkOpen) {
+          try { if (bulkRunning) renderBulk(); else syncBulkCandidates(); } catch (error) { ui.bulkNote.textContent = error.message; }
+        }
+      });
+      ui.bulkPath.addEventListener("change", () => {
+        ui.bulkPath.value = bulkPath(ui.bulkPath.value);
+        bulkSelected.clear();
+        try { GM_setValue(BULK_PATH_KEY, ui.bulkPath.value); bulkHistory = readBulkHistory(); }
+        catch { ui.bulkNote.textContent = "保存目录或读取记录失败。"; }
+        renderBulk();
+      });
+      ui.bulkSync.addEventListener("click", () => { try { syncBulkCandidates(); } catch (error) { ui.bulkNote.textContent = error.message; } });
+      ui.bulkAll.addEventListener("click", () => {
+        bulkItems().forEach((item) => { if (item.fromFilter && bulkEligible(item) && item.job?.status !== "failed") bulkSelected.set(item.key, true); });
+        renderBulk();
+      });
+      ui.bulkNone.addEventListener("click", () => { bulkItems().forEach((item) => bulkSelected.set(item.key, false)); renderBulk(); });
+      ui.bulkStart.addEventListener("click", () => { void startBulk(); });
+      ui.bulkStop.addEventListener("click", () => { bulkStop = true; ui.bulkNote.textContent = "停止后续提交，当前任务处理完毕后停止。"; renderBulk(); });
+      ui.bulkVerify.addEventListener("click", () => {
+        void bridgeRequest("bulk-verify", null).then((result) => { ui.bulkNote.textContent = result.message; }, (error) => { ui.bulkNote.textContent = error.message; });
+      });
+      ui.bulkRefresh.addEventListener("click", () => { void refreshBulk(); });
+      ui.bulkExport.addEventListener("click", exportBulkHistory);
       updateExportControls();
       [ui.keywords, ui.mode, ui.view, ui.pages, ui.refreshAge, ui.follow].forEach((input) => input.addEventListener("change", () => {
         if (singleMovie && input === ui.keywords && parseKeywords(input.value).length) ui.view.value = "keywords";
@@ -1069,31 +1447,36 @@
     const ensure = () => {
       ensureScheduled = false;
       if (!mountPanel()) return;
-      if (!singleMovie && !detailId) document.querySelectorAll(CARD_SELECTOR).forEach((card) => {
-        const movie = movieFromCard(card);
-        if (!movie) return;
-        const cover = card.querySelector(".cover");
-        if (!cover) return;
-        let button = card.querySelector(".rk-card-button");
-        if (!button) {
-          button = element("button", "button is-small is-link x-un-hover rk-card-button", "筛选短评");
-          button.type = "button";
-          cover.append(button);
-        }
-        if (!boundButtons.has(button)) {
-          boundButtons.add(button);
-          button.addEventListener("click", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            const selected = movieFromCard(card);
-            if (!selected) return;
-            if (!singlePanels.has(selected.id)) singlePanels.set(selected.id, createPanel(selected));
-            singlePanels.get(selected.id).open();
-          });
-        }
-        if (!card.querySelector(".rk-fetch-state")) cover.append(element("span", "rk-fetch-state", "未获取"));
-        updateCardStatus(card, movie);
-      });
+      if (!singleMovie && !detailId) {
+        cardsById.clear();
+        document.querySelectorAll(CARD_SELECTOR).forEach((card) => {
+          const movie = movieFromCard(card);
+          if (!movie) return;
+          if (!cardsById.has(movie.id)) cardsById.set(movie.id, []);
+          cardsById.get(movie.id).push(card);
+          const cover = card.querySelector(".cover");
+          if (!cover) return;
+          let button = card.querySelector(".rk-card-button");
+          if (!button) {
+            button = element("button", "button is-small is-link x-un-hover rk-card-button", "筛选短评");
+            button.type = "button";
+            cover.append(button);
+          }
+          if (!boundButtons.has(button)) {
+            boundButtons.add(button);
+            button.addEventListener("click", (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const selected = movieFromCard(card);
+              if (!selected) return;
+              if (!singlePanels.has(selected.id)) singlePanels.set(selected.id, createPanel(selected));
+              singlePanels.get(selected.id).open();
+            });
+          }
+          if (!card.querySelector(".rk-fetch-state")) cover.append(element("span", "rk-fetch-state", "未获取"));
+          updateCardStatus(card, movie);
+        });
+      }
       updateListInfo();
       if (!singleMovie && activeRun?.follow && !activeRun.controller.signal.aborted) enqueueMovies(activeRun, currentMovies());
     };
@@ -1184,6 +1567,25 @@
         .rk-panel .progress-track { height: 2px; flex: 0 0 2px; background: #edf2fa; }
         .rk-panel .progress-track::before { display: block; width: var(--progress, 0%); height: 100%; content: ""; background: var(--blue); transition: width 350ms ease; }
         .rk-panel .workbench { display: grid; flex: 1; grid-template-columns: 210px minmax(0, 1fr); min-height: 0; }
+        .rk-panel .rk-bulk-pane { display: flex; flex: 1; flex-direction: column; gap: 9px; min-height: 0; padding: 13px 17px; }
+        .rk-panel .rk-bulk-heading, .rk-panel .rk-bulk-toolbar, .rk-panel .rk-bulk-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .rk-panel .rk-bulk-heading strong { color: #25344e; font-size: 15px; }
+        .rk-panel .rk-bulk-heading span, .rk-panel .rk-bulk-count, .rk-panel .rk-bulk-note { color: var(--muted); font-size: 11px; }
+        .rk-panel .rk-bulk-destination { display: flex; align-items: center; gap: 9px; color: #52647d; font-size: 12px; }
+        .rk-panel .rk-bulk-destination span { white-space: nowrap; }
+        .rk-panel .rk-bulk-destination input { flex: 1; min-width: 0; height: 34px; padding: 0 9px; border: 1px solid #dce3ed; border-radius: 6px; color: #34445f; background: #fff; }
+        .rk-panel .rk-bulk-count { flex: 1; min-width: 130px; }
+        .rk-panel .rk-bulk-note { margin: 0; line-height: 1.5; }
+        .rk-panel .rk-bulk-list { flex: 1; min-height: 0; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; scrollbar-width: thin; }
+        .rk-panel .rk-bulk-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 11px; border-bottom: 1px solid #edf0f5; }
+        .rk-panel .rk-bulk-item:last-child { border-bottom: 0; }
+        .rk-panel .rk-bulk-item input { flex: 0 0 auto; accent-color: var(--blue); }
+        .rk-panel .rk-bulk-item-info { display: flex; flex: 1; flex-direction: column; min-width: 120px; gap: 3px; }
+        .rk-panel .rk-bulk-item-title { overflow: hidden; color: #3d506c; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+        .rk-panel .rk-bulk-item-meta, .rk-panel .rk-bulk-item-state, .rk-panel .rk-bulk-item-message { color: #65748b; font-size: 11px; }
+        .rk-panel .rk-bulk-item-state { white-space: nowrap; }
+        .rk-panel .rk-bulk-item-message { flex-basis: 100%; padding-left: 22px; overflow-wrap: anywhere; }
+        .rk-panel .rk-bulk-empty { padding: 16px; color: var(--muted); font-size: 12px; }
         .rk-panel .movie-sidebar { display: flex; flex-direction: column; min-height: 0; padding: 13px 8px 10px; border-right: 1px solid var(--line); background: #f8fafc; }
         .rk-panel .sidebar-heading { display: flex; align-items: center; justify-content: space-between; margin: 0 10px 12px; color: #58697f; font-size: 11px; font-weight: 600; }
         .rk-panel .sidebar-heading span { padding: 2px 6px; border-radius: 4px; background: #e9edf4; color: #64748b; font-size: 10px; }
