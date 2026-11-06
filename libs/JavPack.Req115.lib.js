@@ -767,7 +767,8 @@ class Req115 extends Drive115 {
 // BEGIN SAFE115_ARCHIVE_V1
 const create115SafeArchive = (Base) => class Safe115Archive extends Base {
   static SAFE_ARCHIVE_VERSION = "2026-10-27.1";
-  static ARCHIVE_CODE_VERSION = "2026-11-02.1";
+  static ARCHIVE_CODE_VERSION = "2026-11-03.1";
+  static ARCHIVE_CLEANUP_VERSION = "2026-11-06.1";
   static archiveId(value) { return value == null ? "" : String(value); }
   static archiveFailure(message) { return new Error("安全保护：" + message + "，已停止后续操作；未确认的文件和目录保留"); }
   static archiveAck(response, operation) {
@@ -776,6 +777,12 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
   }
   static archiveName(file = {}) { return String(file.n ?? file.name ?? file.file_name ?? ""); }
   static archiveText(value) { return String(value || "").normalize("NFKC").replace(/[‐‑‒–—−]/g, "-").toUpperCase(); }
+  static archiveReleaseText(value) {
+    // Ignore only leading hostname watermarks and bounded VR resolution/index tags.
+    return this.archiveText(value)
+      .replace(/^(?:(?:HTTPS?:\/\/)?(?:[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?\.)+(?:COM|NET|ORG|LA|CC|TV|ME|CN|IO|TO|XYZ|TOP|VIP)@)+/, "")
+      .replace(/(?<![A-Z0-9])VR[\s._-]+[248]K[\s._-]+\d{3}(?![A-Z0-9])/g, " ");
+  }
   static archiveCodePattern(code) {
     const text = this.archiveText(code);
     if (!/^[A-Z0-9\s._-]+$/.test(text) || !/\d/.test(text)) return "";
@@ -792,10 +799,10 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
   }
   static archiveMatchesCode(name, code) {
     const pattern = this.archiveCodePattern(code);
-    return Boolean(pattern && new RegExp(pattern).test(this.archiveText(name)));
+    return Boolean(pattern && new RegExp(pattern).test(this.archiveReleaseText(name)));
   }
   static archiveHasForeignCode(name, code) {
-    let text = this.archiveText(name).replace(/[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}/g, "");
+    let text = this.archiveReleaseText(name).replace(/[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}/g, "");
     const pattern = this.archiveCodePattern(code);
     if (pattern) text = text.replace(new RegExp(pattern, "g"), " ");
     const tokens = text.match(/(?<![A-Z0-9])(?:FC2[\s._-]*(?:PPV[\s._-]*)?\d{5,10}|\d{0,3}[A-Z]{1,12}\d{0,3}[\s._-]+\d{2,10}[A-Z]{0,3}|[A-Z]{2,12}\d{2,10}[A-Z]{0,3}|\d{6}[-_]\d{2,4})(?![A-Z0-9])/g) || [];
@@ -874,15 +881,21 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     } catch (_) { /* Session protection remains effective if userscript storage is unavailable. */ }
     return this.sharedArchiveSources.has(String(cid));
   }
-  static archiveJunk(file, videos, code) {
+  static archiveJunk(file, videos, code, trustedTask = false) {
     const name = this.archiveName(file);
     if (this.archiveHasForeignCode(name, code) || this.archiveSubtitle(file) || /\.(nfo|jpe?g|png|webp)$/i.test(name)) return false;
     const advert = /广告|廣告|推广|推廣|宣传|宣傳|最新地址|下载地址|下载说明|下载必看|网址|免責|免责|read[ ._-]*me|advert|promotion|website/i;
     if (this.archiveVideo(file)) {
       const size = Number(file.s ?? file.size);
-      const mainSizes = videos.map((video) => Number(video.s ?? video.size)).filter((value) => value > 0);
-      return /(?:^|[^a-z])(?:sample|trailer|advert)(?:$|[^a-z])|广告|廣告|预告|預告|试看|試看/i.test(name)
-        && size > 0 && mainSizes.length > 0 && size <= Math.min(64 * 1024 * 1024, Math.min(...mainSizes) * 0.05);
+      const mainSizes = videos.map((video) => Number(video.s ?? video.size)).filter((value) => Number.isFinite(value) && value > 0);
+      // Match only confirmed promotional basenames, including spaced release variants.
+      const stem = this.archiveText(name).replace(/\.[^.]+$/, "").replace(/[\s._-]+/g, "");
+      const knownPromo = /^(?:社[区區]最新情[报報]|台妹[子在]?[线線]上[现現][场場]直播各式花式表演)$/.test(stem);
+      // Broader cleanup is limited to this freshly created, verified offline task.
+      const taskExtra = trustedTask && !this.archiveMatchesCode(name, code) && this.archivePart(name) == null;
+      const limit = (trustedTask ? 150 : 64) * 1024 * 1024;
+      return (taskExtra || knownPromo || /(?:^|[^a-z])(?:sample|trailer|advert)(?:$|[^a-z])|广告|廣告|预告|預告|试看|試看/i.test(name))
+        && size > 0 && mainSizes.length > 0 && size <= Math.min(limit, Math.min(...mainSizes) * 0.05);
     }
     if (this.archiveMatchesCode(name, code)) return false;
     if (/^(?:thumbs\.db|desktop\.ini|\.ds_store)$/i.test(name)) return true;
@@ -905,7 +918,7 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
       || /合集|合辑|混放|作品集|收藏|(?:^|\W)(?:collection|downloads?|actors?|movies)(?:$|\W)/i.test(rootName)) return plan;
     if (!trusted && !this.archiveMatchesCode(rootName, code)) return plan;
     const remaining = tree.files.filter((file) => !keepIds.has(this.archiveId(file.fid)));
-    if (remaining.some((file) => !this.archiveJunk(file, videos, code))) return { ...plan, reason: "存在其他版本或归属不明的文件，未清理" };
+    if (remaining.some((file) => !this.archiveJunk(file, videos, code, trusted))) return { ...plan, reason: "存在其他版本或归属不明的文件，未清理" };
     if (!trusted && [...tree.folders].some(([cid, folder]) => cid !== scope.cid
       && !this.archiveMatchesCode(this.archiveName(folder.path.at(-1)), code)
       && !/^(?:samples?|trailers?|subs?|subtitles?|字幕|广告|廣告|推广|推廣|说明|說明)$/i.test(this.archiveName(folder.path.at(-1))))) return plan;
