@@ -14,9 +14,11 @@ class Drive115 extends Req {
   }
 
   static filesSearch(search_value, params = {}) {
+    const { skipMatchQueue = false, ...searchParams } = params;
     return this.request({
       url: "https://webapi.115.com/files/search",
-      params: { search_value, ...params },
+      params: { search_value, ...searchParams },
+      skipMatchQueue,
     });
   }
 

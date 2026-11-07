@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.match115
 // @namespace       JavDB.match115@blc
-// @version         0.0.47
+// @version         0.0.49
 // @author          blc
 // @description     115 网盘匹配
 // @match           https://javdb.com/*
@@ -37,17 +37,31 @@
 // Util.upStore();
 
 // BEGIN MATCH115_ARCHIVE_COMPAT
-// Apply the small identifier fix even when Tampermonkey keeps an older @require.
+// Apply identifier and release-metadata fixes even with an older cached @require.
 // Missing safety helpers still fail the archive guard instead of weakening it.
 const installMatchArchiveCodeAliases = (requester) => {
-  if (requester.ARCHIVE_CODE_VERSION === "2026-11-02.1" || typeof requester.archiveCodePattern !== "function") return requester;
+  if (requester.ARCHIVE_CODE_VERSION === "2026-11-03.1" || typeof requester.archiveCodePattern !== "function") return requester;
   const originalPattern = requester.archiveCodePattern;
+  const originalForeign = requester.archiveHasForeignCode;
+  requester.archiveReleaseText = function (value) {
+    // Ignore only leading hostname watermarks and bounded VR resolution/index tags.
+    return this.archiveText(value)
+      .replace(/^(?:(?:HTTPS?:\/\/)?(?:[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?\.)+(?:COM|NET|ORG|LA|CC|TV|ME|CN|IO|TO|XYZ|TOP|VIP)@)+/, "")
+      .replace(/(?<![A-Z0-9])VR[\s._-]+[248]K[\s._-]+\d{3}(?![A-Z0-9])/g, " ");
+  };
   requester.archiveCodePattern = function (code) {
     const luxu = this.archiveText(code).match(/^(?:259[\s._-]*)?LUXU[\s._-]*(\d+)$/);
     return luxu ? "(?<![A-Z0-9])(?:259[\\s._-]*)?LUXU[\\s._-]*" + luxu[1] + "(?![A-Z0-9])"
       : originalPattern.call(this, code);
   };
-  requester.ARCHIVE_CODE_VERSION = "2026-11-02.1";
+  requester.archiveMatchesCode = function (name, code) {
+    const pattern = this.archiveCodePattern(code);
+    return Boolean(pattern && new RegExp(pattern).test(this.archiveReleaseText(name)));
+  };
+  requester.archiveHasForeignCode = function (name, code) {
+    return originalForeign.call(this, this.archiveReleaseText(name), code);
+  };
+  requester.ARCHIVE_CODE_VERSION = "2026-11-03.1";
   return requester;
 };
 
@@ -99,6 +113,33 @@ const withMatchTimeout = (promise, message = "115 匹配请求超时") => new Pr
     (err) => { clearTimeout(timer); reject(err); },
   );
 });
+
+// Keep this request path independent of cached versions of filesSearchAllVideos:
+// older copies put skipMatchQueue in the URL and turn failed responses into [].
+const searchMatchVideos = async (searchValue, { manual = false } = {}) => {
+  const requestPage = async (limit) => {
+    const response = await Req115.request({
+      url: "https://webapi.115.com/files/search",
+      params: { search_value: searchValue, type: 4, ...(limit ? { limit } : {}) },
+      skipMatchQueue: manual,
+    });
+    if (!response || response.state === false || response.state === 0 || !Array.isArray(response.data)) {
+      const reason = response?.error_msg || response?.message || response?.error || response?.msg || "接口没有返回有效结果";
+      throw new Error(`115 搜索失败：${String(reason).slice(0, 160)}`);
+    }
+    return response;
+  };
+  const first = await requestPage();
+  const count = Number(first.count) || 0;
+  const pageSize = Number(first.page_size) || 0;
+  if (count > pageSize && first.data.length) {
+    const full = await requestPage(count);
+    if (!full.data.length) throw new Error("115 搜索失败：分页结果为空");
+    return full.data;
+  }
+  if (count > 0 && !first.data.length) throw new Error("115 搜索失败：结果数量与返回文件不一致");
+  return first.data;
+};
 
 const isAutoMatchEnabled = () => GM_getValue(AUTO_MATCH_STORAGE_KEY, false) === true;
 
@@ -630,7 +671,7 @@ const getPageDetails = (dom = document) => {
       // Context-menu matching is an explicit one-card action.  It must not
       // wait behind the waterfall/recheck search coordinator.
       const sources = await withMatchTimeout((async () => {
-        const { data = [] } = await Req115.filesSearchAllVideos(codes.join(" "), { skipMatchQueue: true });
+        const data = await searchMatchVideos(codes.join(" "), { manual: true });
         return enrichMetadata(extractData(data.filter((it) => regex.test(it.n))), { code, codes, regex });
       })(), "115 \u5339\u914d\u6216\u5143\u6570\u636e\u8865\u5168\u8d85\u65f6");
       if (load.dataset.uid !== UUID) return;
@@ -642,7 +683,7 @@ const getPageDetails = (dom = document) => {
       syncQuickViewState("match", sources);
     } catch (err) {
       if (load.dataset.uid !== UUID) return;
-      cont.innerHTML = "匹配失败";
+      cont.textContent = `匹配失败：${err?.message || "请稍后重试"}`;
       Util.print(err?.message);
     }
 
@@ -969,6 +1010,18 @@ const getPageDetails = (dom = document) => {
     button?.classList.remove("is-loading");
     if (button) button.disabled = false;
   };
+  const renderSearchFailure = (details, error, fallback) => {
+    if (details.target?.dataset.manualMatchPending && !details.manual) return;
+    const reason = String(error?.message || "请稍后重试").slice(0, 180);
+    if (fallback?.data?.length) {
+      matchAfter(details, fallback.data);
+      const tag = details.target.querySelector(`.${TARGET_CLASS}`);
+      if (tag) tag.title = `本次刷新失败：${reason}\n${tag.title}`;
+      return;
+    }
+    renderUnknown(details);
+    setMatchTag(details, "匹配失败", "is-unknown", `${reason}；右键重试`);
+  };
   const renderMetadataPending = (details) => {
     if (details.target?.dataset.manualMatchPending && !details.manual) return;
     setMatchTag(details, METADATA_TXT, "is-metadata-pending", "\u5df2\u53d1\u73b0\u89c6\u9891\uff0c\u6b63\u5728\u8865\u5168\u76ee\u5f55\u3001\u5c01\u9762\u548c\u5b57\u5e55\u4fe1\u606f");
@@ -1170,7 +1223,7 @@ const getPageDetails = (dom = document) => {
       wait[searchKey] = activePending;
       loading = true;
       try {
-        const { data = [] } = await withMatchTimeout(Req115.filesSearchAllVideos(searchKey));
+        const data = await withMatchTimeout(searchMatchVideos(searchKey));
         const pendingItems = (wait[searchKey] || []).filter((it) => !it.cancelled && !cancelHiddenAutoItem(it));
         if (pendingItems.length) wait[searchKey] = pendingItems;
         else delete wait[searchKey];
@@ -1187,8 +1240,7 @@ const getPageDetails = (dom = document) => {
           if (!it.cancelled) {
             const record = MatchCache.getRecord(it.code) ?? MatchCache.getRecord(it.prefix);
             if (record?.phase === "metadata") renderMetadataPending(it);
-            else if (record?.data) after?.(it, record.data);
-            else renderUnknown(it);
+            else renderSearchFailure(it, err, record);
           }
           settleItem(it, { failed: true });
         });
@@ -1527,12 +1579,12 @@ const getPageDetails = (dom = document) => {
     if (!movie) return;
 
     const code = movie.querySelector(CODE_SELECTOR)?.textContent.trim();
-    const target = movie.querySelector(`.${TARGET_CLASS}`);
-    if (!code || !target) return;
+    if (!code || !movie.querySelector(`.${TARGET_CLASS}`)) return;
 
     const parsed = matchBefore(movie);
     if (!parsed) return;
     const details = { ...parsed, manual: true };
+    const target = details.target;
     const fallback = MatchCache.getRecord(details.code) ?? MatchCache.getRecord(details.prefix);
     // Force matching bypasses the automatic queue, but the old local result
     // stays available as a safe fallback while 115 indexes the new file.
@@ -1548,8 +1600,8 @@ const getPageDetails = (dom = document) => {
       // Manual right-click/rematch is an independent one-card lane. It skips
       // both the page probe queue and Req115's global match-search slot, so it
       // can run beside automatic matching or unmatched recheck.
-      const { data = [] } = await withMatchTimeout(
-        Req115.filesSearchAllVideos(details.codes.join(" "), { skipMatchQueue: true }),
+      const data = await withMatchTimeout(
+        searchMatchVideos(details.codes.join(" "), { manual: true }),
         "115 手动强制匹配请求超时",
       );
       if (target.dataset.uid !== requestId) return;
@@ -1590,13 +1642,7 @@ const getPageDetails = (dom = document) => {
       matchAfter(details, sources);
     } catch (err) {
       if (target.dataset.uid !== requestId) return;
-      if (fallback?.data?.length) {
-        MatchCache.set(code, fallback.data);
-        matchAfter(details, fallback.data);
-      } else if (fallback) {
-        MatchCache.set(code, []);
-        matchAfter(details, []);
-      } else renderUnknown(details);
+      renderSearchFailure(details, err, fallback);
       Util.print(err?.message);
     } finally {
       if (target.dataset.uid === requestId) {
