@@ -214,19 +214,27 @@ class Req115 extends Drive115 {
   }
 
   static notifyGlobalMatchSignal() {
-    try { this.getGlobalMatchSignal().channel?.postMessage({ type: "slot" }); } catch (_) {}
+    const signal = this.getGlobalMatchSignal();
+    [...signal.waiters].forEach((wake) => wake());
+    try { signal.channel?.postMessage({ type: "slot" }); } catch (_) {}
   }
 
-  static waitForGlobalMatchSignal(ms) {
+  static waitForGlobalMatchSignal(ms, abortSignal) {
     const signal = this.getGlobalMatchSignal();
+    if (abortSignal?.aborted || this.getRequestCoordinator().paused) return Promise.resolve();
     return new Promise((resolve) => {
       let timer;
+      let done = false;
       const wake = () => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
         signal.waiters.delete(wake);
+        abortSignal?.removeEventListener?.("abort", wake);
         resolve();
       };
       signal.waiters.add(wake);
+      abortSignal?.addEventListener?.("abort", wake, { once: true });
       timer = setTimeout(wake, Math.max(50, Math.min(ms, 1000)));
     });
   }
@@ -245,17 +253,19 @@ class Req115 extends Drive115 {
     }
   }
 
-  static async acquireGlobalMatchSlot() {
+  static async acquireGlobalMatchSlot(abortSignal) {
     if (!this.canCoordinateMatchSearchAcrossTabs()) return () => {};
 
     const owner = this.getGlobalMatchOwner();
+    const coordinator = this.getRequestCoordinator();
     for (;;) {
+      if (coordinator.paused || abortSignal?.aborted) return () => {};
       const now = Date.now();
       const slot = this.getGlobalMatchSlot() || {};
       const ownerBusy = slot.owner && slot.owner !== owner && Number(slot.leaseUntil) > now;
       const nextAt = Math.max(Number(slot.lastFinishedAt || 0) + this.REQUEST_GAP, ownerBusy ? Number(slot.leaseUntil) : 0);
       if (nextAt > now) {
-        await this.waitForGlobalMatchSignal(nextAt - now);
+        await this.waitForGlobalMatchSignal(nextAt - now, abortSignal);
         continue;
       }
 
@@ -264,13 +274,18 @@ class Req115 extends Drive115 {
       // GM storage does not offer compare-and-set.  Give a simultaneous tab a
       // short claim window, then verify that this tab still owns the lease.
       await new Promise((resolve) => setTimeout(resolve, 40));
-      if (this.getGlobalMatchSlot()?.owner !== owner) continue;
-
-      return () => {
+      const release = () => {
         const current = this.getGlobalMatchSlot();
         if (current?.owner !== owner) return;
         this.setGlobalMatchSlot({ ...current, owner: "", leaseUntil: 0, lastFinishedAt: Date.now() });
       };
+      if (coordinator.paused || abortSignal?.aborted) {
+        release();
+        return () => {};
+      }
+      if (this.getGlobalMatchSlot()?.owner !== owner) continue;
+
+      return release;
     }
   }
 
@@ -305,31 +320,89 @@ class Req115 extends Drive115 {
       if (coordinator.running || coordinator.paused || !coordinator.queue.length) return;
       coordinator.running = true;
       const entry = coordinator.queue.shift();
+      if (!entry || entry.cancelled || entry.signal?.aborted) {
+        coordinator.running = false;
+        if (entry && !entry.settled) {
+          entry.settled = true;
+          entry.cleanup?.();
+          entry.reject(new DOMException("Aborted", "AbortError"));
+        }
+        if (!coordinator.paused && coordinator.queue.length) coordinator.drain();
+        return;
+      }
       coordinator.current = entry;
+      let executed = false;
       try {
         const wait = Math.max(0, coordinator.lastFinishedAt + this.REQUEST_GAP - Date.now());
-        if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
-        if (coordinator.paused) {
-          if (!entry.cancelled) coordinator.queue.unshift(entry);
+        if (wait) {
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              entry.wakeWait = null;
+              resolve();
+            };
+            const timer = setTimeout(finish, wait);
+            entry.wakeWait = finish;
+          });
+        }
+        if (entry.cancelled || entry.signal?.aborted) {
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.cleanup?.();
+            entry.reject(new DOMException("Aborted", "AbortError"));
+          }
           return;
         }
-        const releaseGlobalSlot = await this.acquireGlobalMatchSlot();
+        if (coordinator.paused) {
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.cleanup?.();
+            entry.reject(new Error(coordinator.paused.reason));
+          }
+          return;
+        }
+        const releaseGlobalSlot = await this.acquireGlobalMatchSlot(entry.signal);
         try {
+          if (entry.cancelled || entry.signal?.aborted) {
+            if (!entry.settled) {
+              entry.settled = true;
+              entry.cleanup?.();
+              entry.reject(new DOMException("Aborted", "AbortError"));
+            }
+            return;
+          }
           if (coordinator.paused) {
-            if (!entry.cancelled) coordinator.queue.unshift(entry);
+            if (!entry.settled) {
+              entry.settled = true;
+              entry.cleanup?.();
+              entry.reject(new Error(coordinator.paused.reason));
+            }
             return;
           }
           entry.started = true;
-          entry.resolve(await entry.task());
+          executed = true;
+          const result = await entry.task();
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.cleanup?.();
+            entry.resolve(result);
+          }
         } finally {
           releaseGlobalSlot();
         }
       } catch (err) {
-        entry.reject(err);
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.cleanup?.();
+          entry.reject(err);
+        }
       } finally {
         coordinator.running = false;
         if (coordinator.current === entry) coordinator.current = null;
-        coordinator.lastFinishedAt = Date.now();
+        if (executed) coordinator.lastFinishedAt = Date.now();
         if (!coordinator.paused && coordinator.queue.length) coordinator.drain();
       }
     };
@@ -337,11 +410,37 @@ class Req115 extends Drive115 {
     return coordinator;
   }
 
-  static queue115Request(task) {
+  static queue115Request(task, signal) {
     const coordinator = this.getRequestCoordinator();
     if (coordinator.paused) return Promise.reject(new Error(coordinator.paused.reason));
+    if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
     return new Promise((resolve, reject) => {
-      coordinator.queue.push({ task, resolve, reject });
+      const entry = {
+        task,
+        signal,
+        resolve,
+        reject,
+        started: false,
+        cancelled: false,
+        settled: false,
+        wakeWait: null,
+        cleanup: null,
+      };
+      const onAbort = () => {
+        if (entry.started || entry.settled) return;
+        entry.cancelled = true;
+        const idx = coordinator.queue.indexOf(entry);
+        if (idx >= 0) coordinator.queue.splice(idx, 1);
+        entry.wakeWait?.();
+        entry.settled = true;
+        entry.cleanup?.();
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanup = () => signal.removeEventListener("abort", onAbort);
+      }
+      coordinator.queue.push(entry);
       coordinator.drain();
     });
   }
@@ -351,11 +450,21 @@ class Req115 extends Drive115 {
     if (coordinator.paused) return;
     coordinator.paused = { reason, at: Date.now() };
     const error = new Error(reason);
-    if (coordinator.current && !coordinator.current.started) {
+    if (coordinator.current && !coordinator.current.started && !coordinator.current.settled) {
       coordinator.current.cancelled = true;
+      coordinator.current.settled = true;
+      coordinator.current.cleanup?.();
+      coordinator.current.wakeWait?.();
       coordinator.current.reject(error);
     }
-    coordinator.queue.splice(0).forEach((entry) => entry.reject(error));
+    coordinator.queue.splice(0).forEach((entry) => {
+      if (entry.settled) return;
+      entry.cancelled = true;
+      entry.settled = true;
+      entry.cleanup?.();
+      entry.reject(error);
+    });
+    this.notifyGlobalMatchSignal();
     // A risk response from a read endpoint must also stop queued write work.
     // Recovery remains tied to the existing successful verification path.
     this.pauseMutations(reason);
@@ -384,7 +493,9 @@ class Req115 extends Drive115 {
     // Page matching is the only automatic high-fan-out path.  Keep those
     // searches serialized at one second globally across JavDB tabs; archive/
     // offline internals stay outside this read-search coordinator.
-    return this.isMatchSearchRequest(requestConfig) && !skipMatchQueue ? this.queue115Request(execute) : execute();
+    return this.isMatchSearchRequest(requestConfig) && !skipMatchQueue
+      ? this.queue115Request(execute, requestConfig.signal)
+      : execute();
   }
 
   static getMutationCoordinator() {
@@ -395,6 +506,7 @@ class Req115 extends Drive115 {
     coordinator = {
       queue: [],
       current: null,
+      waiting: null,
       running: false,
       draining: false,
       paused: null,
@@ -417,31 +529,64 @@ class Req115 extends Drive115 {
       if (coordinator.running || coordinator.draining || coordinator.paused || !coordinator.queue.length) return;
       coordinator.draining = true;
       const entry = coordinator.queue.shift();
+      let executed = false;
       try {
         const wait = Math.max(0, coordinator.lastFinishedAt + coordinator.gap - Date.now());
-        if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+        if (wait) {
+          coordinator.waiting = entry;
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              entry.wakeWait = null;
+              resolve();
+            };
+            const timer = setTimeout(finish, wait);
+            entry.wakeWait = finish;
+          });
+          if (coordinator.waiting === entry) coordinator.waiting = null;
+        }
+        if (entry.cancelled) {
+          emit(entry, coordinator.paused ? "paused" : "cancelled");
+          return;
+        }
         if (coordinator.paused) {
-          coordinator.queue.unshift(entry);
+          entry.cancelled = true;
           emit(entry, "paused");
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.reject(new Error(coordinator.paused.reason));
+          }
           return;
         }
 
         coordinator.running = true;
+        executed = true;
         entry.startedAt = Date.now();
         coordinator.current = entry;
         emit(entry, "running");
         try {
-          entry.resolve(await entry.task());
+          const result = await entry.task();
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.resolve(result);
+          }
         } catch (err) {
           entry.onError?.(err);
-          entry.reject(err);
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.reject(err);
+          }
         }
       } finally {
         coordinator.running = false;
         coordinator.current = null;
+        if (coordinator.waiting === entry) coordinator.waiting = null;
         coordinator.draining = false;
-        coordinator.lastFinishedAt = Date.now();
-        emit(entry, coordinator.paused ? "paused" : "finished");
+        if (executed) coordinator.lastFinishedAt = Date.now();
+        if (!entry.cancelled) emit(entry, coordinator.paused ? "paused" : "finished");
         if (!coordinator.paused && coordinator.queue.length) setTimeout(coordinator.drain, coordinator.gap);
       }
     };
@@ -471,6 +616,9 @@ class Req115 extends Drive115 {
         onState,
         onError: (err) => this.reportMutationError(err),
         queuedAt: Date.now(),
+        cancelled: false,
+        settled: false,
+        wakeWait: null,
       };
       coordinator.queue.push(entry);
       onState?.({ ...this.getMutationState(coordinator), state: coordinator.paused ? "paused" : "queued", label });
@@ -483,9 +631,20 @@ class Req115 extends Drive115 {
     if (coordinator.paused) return;
     coordinator.paused = { reason, at: Date.now() };
     const error = new Error(reason);
-    coordinator.queue.splice(0).forEach((entry) => entry.reject(error));
+    if (coordinator.waiting && !coordinator.waiting.settled) {
+      coordinator.waiting.cancelled = true;
+      coordinator.waiting.settled = true;
+      coordinator.waiting.wakeWait?.();
+      coordinator.waiting.reject(error);
+    }
+    coordinator.queue.splice(0).forEach((entry) => {
+      if (entry.settled) return;
+      entry.cancelled = true;
+      entry.settled = true;
+      entry.reject(error);
+    });
     try {
-      window.Grant?.notify?.({ status: "warn", icon: "warning", msg: `115 操作已暂停：${reason}` });
+      window.Grant?.notify?.({ status: "warn", icon: "warn", msg: `115 操作已暂停：${reason}` });
     } catch (_) {}
   }
 
@@ -515,12 +674,24 @@ class Req115 extends Drive115 {
   static cancelPendingMutations(reason = "已取消排队操作") {
     const coordinator = this.getMutationCoordinator();
     const error = new Error(reason);
-    coordinator.queue.splice(0).forEach((entry) => entry.reject(error));
+    if (coordinator.waiting && !coordinator.waiting.settled) {
+      coordinator.waiting.cancelled = true;
+      coordinator.waiting.settled = true;
+      coordinator.waiting.wakeWait?.();
+      coordinator.waiting.reject(error);
+    }
+    coordinator.queue.splice(0).forEach((entry) => {
+      if (entry.settled) return;
+      entry.cancelled = true;
+      entry.settled = true;
+      entry.reject(error);
+    });
   }
 
   static isRiskError(err) {
-    const code = Number(err?.errcode ?? err?.code ?? err?.response?.errcode);
-    const message = String(err?.message || err?.error_msg || err?.response?.error_msg || "");
+    if (err?.risk === true) return true;
+    const code = Number(err?.errcode ?? err?.code ?? err?.response?.errcode ?? err?.response?.code);
+    const message = [err?.message, err?.error_msg, err?.response?.error_msg, err?.response?.message].filter(Boolean).join(" ");
     return code === 911 || /安全验证|风控|操作频繁|请求频繁|captcha|risk.?control/i.test(message);
   }
 
@@ -528,13 +699,70 @@ class Req115 extends Drive115 {
     if (this.isRiskError(err)) this.pauseMutations(err?.message || "115 需要安全验证");
   }
 
-  static async filesAll(cid, params = {}) {
-    const res = await this.files(cid, params);
-    // 🛡️ 防御补丁：如果 res 是空的，直接返回空数据格式
+  static MAX_LIST_PAGE_SIZE = 1150;
+  static MAX_LIST_PAGES = 200;
+  static FILES_ALL_PAGINATED = true;
+  static DIR_CACHE_PREFIX = "115_DIR_V2:";
+  static DIR_CACHE_MONTH_KEY = "115_CD";
+
+  static async paginate115List(fetchPage, params = {}) {
+    const hasExplicitPaging = params.limit != null || params.offset != null;
+    const res = await fetchPage(params);
     if (!res) return { data: [] };
-    // 🛡️ 防御补丁：给予默认值，防止解构报错
-    const { count = 0, page_size = 0, data = [] } = res;
-    return count > page_size && data.length ? this.files(cid, { ...params, limit: count }) : res;
+    if (res.state === false || res.state === 0 || !Array.isArray(res.data)) return res;
+    if (hasExplicitPaging) return res;
+
+    const total = Number(res.count || 0);
+    if (!Number.isFinite(total) || total <= res.data.length || !res.data.length) return res;
+
+    let seed = res;
+    if (total <= this.MAX_LIST_PAGE_SIZE) {
+      const full = await fetchPage({ ...params, limit: total });
+      if (!full || full.state === false || full.state === 0 || !Array.isArray(full.data)) return full || { data: [] };
+      if (!full.data.length || full.data.length >= total) return full;
+      seed = full;
+    }
+
+    const seen = new Set();
+    const itemKey = (item) => {
+      if (!item || typeof item !== "object") return "";
+      const fid = item.fid != null ? String(item.fid).trim() : "";
+      if (fid && fid !== "0") return `f:${fid}`;
+      const itemCid = item.cid != null ? String(item.cid).trim() : "";
+      return itemCid ? `c:${itemCid}` : "";
+    };
+    const merged = [];
+    const pushUnique = (items) => {
+      let added = 0;
+      for (const item of items) {
+        const key = itemKey(item);
+        if (key) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        merged.push(item);
+        added++;
+      }
+      return added;
+    };
+
+    pushUnique(seed.data);
+    let offset = seed.data.length;
+    for (let page = 1; page < this.MAX_LIST_PAGES && offset < total; page++) {
+      const next = await fetchPage({ ...params, limit: this.MAX_LIST_PAGE_SIZE, offset });
+      if (!next || next.state === false || next.state === 0 || !Array.isArray(next.data)) return next || { data: [] };
+      if (!next.data.length) break;
+      const added = pushUnique(next.data);
+      if (!added) break;
+      offset += next.data.length;
+    }
+    return { ...seed, data: merged, page_size: merged.length };
+  }
+
+  static async filesAll(cid, params = {}) {
+    const { pathOnly = false, ...query } = params || {};
+    if (pathOnly) return this.files(cid, { ...query, limit: 1 });
+    return this.paginate115List((pageParams) => this.files(cid, pageParams), query);
   }
 
   static filesAllVideos(cid, params = {}) {
@@ -546,12 +774,7 @@ class Req115 extends Drive115 {
   }
 
   static async filesSearchAll(search_value, params = {}) {
-    const res = await this.filesSearch(search_value, params);
-    // 🛡️ 防御补丁：如果 res 是空的，直接返回空数据格式
-    if (!res) return { data: [] };
-    // 🛡️ 防御补丁：给予默认值，防止解构报错
-    const { count = 0, page_size = 0, data = [] } = res;
-    return count > page_size && data.length ? this.filesSearch(search_value, { ...params, limit: count }) : res;
+    return this.paginate115List((pageParams) => this.filesSearch(search_value, pageParams), params || {});
   }
 
   static filesSearchAllVideos(search_value, params = {}) {
@@ -562,15 +785,38 @@ class Req115 extends Drive115 {
     return this.filesSearchAll(search_value, { ...params, fc: 1 });
   }
 
+  static clearDirCache() {
+    try {
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(this.DIR_CACHE_PREFIX)) keys.push(key);
+      }
+      keys.forEach((key) => localStorage.removeItem(key));
+    } catch (_) {}
+  }
+
   static async handleDir(routes) {
     if (routes.length === 1 && /^\d{5,}$/.test(routes[0])) return routes[0];
 
+    const month = new Date().getMonth().toString();
+    try {
+      if (localStorage.getItem(this.DIR_CACHE_MONTH_KEY) !== month) {
+        this.clearDirCache();
+        localStorage.setItem(this.DIR_CACHE_MONTH_KEY, month);
+      }
+    } catch (_) {}
+
     let cid;
     const routesStr = routes.join("/");
-    const cachedCid = localStorage.getItem(routesStr);
+    const cacheKey = `${this.DIR_CACHE_PREFIX}${routesStr}`;
+    let cachedCid = "";
+    try {
+      cachedCid = localStorage.getItem(cacheKey) || "";
+    } catch (_) {}
 
     if (cachedCid) {
-      const res = await this.files(cachedCid);
+      const res = await this.files(cachedCid, { limit: 1 });
       if (res?.path?.length) {
         const path = res.path.slice(1).map((p) => p.name);
         if (path.join("/") === routesStr) cid = cachedCid;
@@ -581,21 +827,27 @@ class Req115 extends Drive115 {
       cid = "0";
 
       for (const route of routes) {
-        const { data } = await this.filesSearchAllFolders(route, { cid });
-        let folder = data.find((folder) => folder.n === route);
+        const { data = [] } = (await this.filesSearchAllFolders(route, { cid, skipMatchQueue: true })) || {};
+        let folder = data.find((item) => {
+          if (!item || item.n !== route) return false;
+          const fid = item.fid != null ? String(item.fid).trim() : "";
+          if (fid && fid !== "0") return false;
+          const parentId = item.pid ?? item.parent_id;
+          return parentId == null || String(parentId) === String(cid);
+        });
         if (!folder) folder = await this.filesAdd(route, cid);
-        cid = folder?.cid;
+        if (folder && folder.state === false) {
+          cid = "";
+          break;
+        }
+        cid = folder?.cid ?? folder?.data?.cid;
         if (!cid) break;
       }
     }
 
-    const month = new Date().getMonth().toString();
-    if (localStorage.getItem("115_CD") !== month) {
-      localStorage.clear();
-      localStorage.setItem("115_CD", month);
+    if (cid) {
+      try { localStorage.setItem(cacheKey, String(cid)); } catch (_) {}
     }
-
-    if (cid) localStorage.setItem(routesStr, cid);
     return cid;
   }
 
@@ -770,11 +1022,29 @@ class Req115 extends Drive115 {
 const create115SafeArchive = (Base) => class Safe115Archive extends Base {
   static SAFE_ARCHIVE_VERSION = "2026-10-27.1";
   static ARCHIVE_CODE_VERSION = "2026-11-03.1";
-  static ARCHIVE_CLEANUP_VERSION = "2026-11-06.1";
+  static ARCHIVE_CLEANUP_VERSION = "2026-11-30.4";
+  static ARCHIVE_VIDEO_EXTENSION = /\.(?:mp4|mkv|avi|wmv|mov|flv|ts|m2ts|mts|m4v|webm|rmvb|rm|mpg|mpeg|vob|ogv|3gp|3g2|asf|f4v|m2v)$/i;
+  static ARCHIVE_SUBTITLE_EXTENSION = /\.(?:srt|ass|ssa|vtt|sub|idx|sup|smi|sami|scc|ttml|dfxp)$/i;
+  static ARCHIVE_MEDIA_PROTECTED_EXTENSION = /\.(?:iso|img|cue|ifo|bup|mpls|bdmv|clpi|flac|wav|mka|dts|ac3|eac3|aac|m4a|mp3)$/i;
+  static ARCHIVE_KNOWN_CLUTTER_EXTENSION = /\.(?:txt|md|rtf|pdf|docx?|odt|xlsx?|pptx?|csv|html?|xhtml|mht(?:ml)?|css|js|ico|url|webloc|website|lnk|torrent|nzb|apk|exe|msi|bat|cmd|vbs|ps1|sh|dmg|ipa|chm|log|ini|db|sfv|md5|sha1|m3u|pls|nfo|avif|bmp|gif|jpe?g|png|svg|tiff?|webp)$/i;
+  static ARCHIVE_PROMO_NAME = /(?:^|[^a-z])(?:sample|trailer|preview|advert|promo|promotion|website)(?:$|[^a-z])|广告|廣告|推广|推廣|宣传|宣傳|预告|預告|试看|試看|最新[地位]址|下载地址|下载说明|下载必看|网址|免[责責]|社[区區]最新情[报報]|直播|福利[群包]?|收藏不迷路|read[ ._-]*me/i;
+  static ARCHIVE_TECH_TOKEN = /^(?:(?:CD|DISC|PART|PT|EP|MP)[\s._-]*\d+|[HX][\s._-]*26[45]|(?:F|U|Q)?HD[\s._-]*(?:720|1080|1440|2160|4320)P?|HEVC[\s._-]*(?:8|10|12)(?:BIT)?|AAC[\s._-]*(?:20|51|71)|FPS[\s._-]*(?:24|25|30|50|60|90|120)|BIT[\s._-]*(?:8|10|12))$/;
+  static ARCHIVE_AD_CODE_TOKEN = /^(?:VIP|APP|TG|QQ|WX|SIS|AV|SEX|LIVE|ENTRY|PROMO|AD|WWW)[\s._-]*\d{2,10}[A-Z]{0,3}$/;
+  static TASK_VIDEO_MAX_BYTES = 150 * 1024 ** 2;
+  static TASK_UNKNOWN_MAX_BYTES = 50 * 1024 ** 2;
   static archiveId(value) { return value == null ? "" : String(value); }
-  static archiveFailure(message) { return new Error("安全保护：" + message + "，已停止后续操作；未确认的文件和目录保留"); }
+  static archiveFailure(message, response) {
+    const error = new Error("安全保护：" + message + "，已停止后续操作；未确认的文件和目录保留");
+    if (response && typeof response === "object") {
+      error.response = response;
+      if (response.errcode != null) error.errcode = response.errcode;
+      if (response.code != null && error.code == null) error.code = response.code;
+      if (this.isRiskResponse?.(response)) error.risk = true;
+    }
+    return error;
+  }
   static archiveAck(response, operation) {
-    if (response?.state !== true && response?.state !== 1) throw this.archiveFailure(operation + "未得到成功确认");
+    if (response?.state !== true && response?.state !== 1) throw this.archiveFailure(operation + "未得到成功确认", response);
     return response;
   }
   static archiveName(file = {}) { return String(file.n ?? file.name ?? file.file_name ?? ""); }
@@ -803,17 +1073,19 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     const pattern = this.archiveCodePattern(code);
     return Boolean(pattern && new RegExp(pattern).test(this.archiveReleaseText(name)));
   }
-  static archiveHasForeignCode(name, code) {
+  static archiveHasForeignCode(name, code, { ignoreAdTokens = false } = {}) {
     let text = this.archiveReleaseText(name).replace(/[0-9A-F]{8}-(?:[0-9A-F]{4}-){3}[0-9A-F]{12}/g, "");
     const pattern = this.archiveCodePattern(code);
     if (pattern) text = text.replace(new RegExp(pattern, "g"), " ");
     const tokens = text.match(/(?<![A-Z0-9])(?:FC2[\s._-]*(?:PPV[\s._-]*)?\d{5,10}|\d{0,3}[A-Z]{1,12}\d{0,3}[\s._-]+\d{2,10}[A-Z]{0,3}|[A-Z]{2,12}\d{2,10}[A-Z]{0,3}|\d{6}[-_]\d{2,4})(?![A-Z0-9])/g) || [];
-    return tokens.some((token) => !/^(?:CD|DISC|PART|PT|EP|MP)[\s._-]*\d+$/.test(token));
+    return tokens.some((token) => !this.ARCHIVE_TECH_TOKEN.test(token) && !(ignoreAdTokens && this.ARCHIVE_AD_CODE_TOKEN.test(token)));
   }
   static archivePart(name) {
     const text = this.archiveText(name);
-    const match = text.match(/(?:^|[^A-Z0-9])(?:CD|DISC|PART|PT|EP)[\s._-]*(\d{1,3})(?=$|[^A-Z0-9])/)
-      || text.match(/\.(\d{2})(?=(?:\.[^.]+){0,2}\.(?:MP4|MKV|AVI|WMV|SRT|ASS|SSA|VTT|SUB|IDX)$)/);
+    let match = text.match(/(?:^|[^A-Z0-9])(?:CD|DISC|PART|PT|EP)[\s._-]*(\d{1,3})(?=$|[^A-Z0-9])/);
+    if (!match && (this.ARCHIVE_VIDEO_EXTENSION.test(text) || /\.(?:SRT|ASS|SSA|VTT|SUB|IDX)$/.test(text))) {
+      match = text.match(/\.(\d{2})(?=(?:\.[^.]+){1,3}$)/);
+    }
     return match ? Number(match[1]) : null;
   }
   static archiveSubtitle(file) { return /\.(srt|ass|ssa|vtt|sub|idx)$/i.test(this.archiveName(file)); }
@@ -849,7 +1121,7 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     const used = new Set();
     return files.map((file) => {
       const name = this.archiveName(file);
-      const ext = name.split(".").at(-1).toLowerCase();
+      const ext = name.normalize("NFKC").trimEnd().split(".").at(-1).toLowerCase();
       let base = bases.get(this.archiveId(file.fid));
       if (!base) {
         const part = this.archivePart(name);
@@ -883,21 +1155,72 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     } catch (_) { /* Session protection remains effective if userscript storage is unavailable. */ }
     return this.sharedArchiveSources.has(String(cid));
   }
-  static archiveJunk(file, videos, code, trustedTask = false) {
+  static archiveTaskRules(options) {
+    const parseExts = (list) => new Set((Array.isArray(list) ? list : []).filter((ext) => typeof ext === "string")
+      .map((ext) => this.archiveText(ext).trim().replace(/^\./, "")).filter((ext) => /^[A-Z][A-Z0-9]*$/.test(ext)));
+    const bytes = /^\d+$/.test(String(options?.videoMaxMiB)) ? Number(options.videoMaxMiB) * 1024 ** 2 : NaN;
+    return {
+      extraExtensions: parseExts(options?.extraExtensions),
+      keepExtensions: parseExts(options?.keepExtensions),
+      videoMaxBytes: Number.isSafeInteger(bytes) ? bytes : this.TASK_VIDEO_MAX_BYTES,
+    };
+  }
+  static archiveIsPromo(name) {
+    const normalized = this.archiveText(name).trim();
+    const compact = normalized.replace(/\.[^.]+$/, "").replace(/[\s._-]+/g, "");
+    return this.ARCHIVE_PROMO_NAME.test(normalized) || this.ARCHIVE_PROMO_NAME.test(compact);
+  }
+  static archiveJunk(file, videos, code, trustedTask = false, rules) {
     const name = this.archiveName(file);
+    const isVideo = this.archiveVideo(file);
+    if (trustedTask) {
+      const normalized = this.archiveText(name).trim();
+      const ext = normalized.match(/\.([A-Z0-9]+)$/)?.[1] || "";
+      if (ext && rules?.keepExtensions?.has(ext)) return false;
+      if (this.ARCHIVE_SUBTITLE_EXTENSION.test(normalized) || this.ARCHIVE_MEDIA_PROTECTED_EXTENSION.test(normalized)) return false;
+      const isPromo = this.archiveIsPromo(name);
+      const rawSize = file.s ?? file.size;
+      const hasValidSize = /^\d+$/.test(String(rawSize));
+      const size = Number(rawSize);
+      if (isVideo) {
+        const limit = rules?.videoMaxBytes ?? this.TASK_VIDEO_MAX_BYTES;
+        const mainSizes = videos.map((video) => Number(video.s ?? video.size)).filter((value) => Number.isFinite(value) && value > 0);
+        if (!hasValidSize || !(size > 0) || size > limit || !mainSizes.length || size >= Math.min(...mainSizes)) return false;
+        if (isPromo) return true;
+        if (this.archiveMatchesCode(name, code) || this.archivePart(name) != null) return false;
+        return !this.archiveHasForeignCode(name, code, { ignoreAdTokens: true });
+      }
+      const splitVolume = /\.(?:[RZ]\d{2,3}|\d{3})(?:\.|$)/.test(normalized);
+      if (/\.(?:ZIP|7Z|RAR|[RZ]\d{2,3}|\d{3})$/.test(normalized)) {
+        if (splitVolume || this.archivePart(name) != null) return false;
+        if (isPromo) return true;
+        if (hasValidSize && size > this.TASK_UNKNOWN_MAX_BYTES) return false;
+        if (/(?:^|[^A-Z])(?:SUB|SUBS|SUBTITLE|SUBTITLES|SRT|ASS|SSA)(?:$|[^A-Z])|字幕/.test(normalized)) return false;
+        if (this.archiveMatchesCode(name, code) || this.archiveHasForeignCode(name, code, { ignoreAdTokens: true })) return false;
+        return true;
+      }
+      if (this.ARCHIVE_KNOWN_CLUTTER_EXTENSION.test(normalized)
+        || /^(?:THUMBS\.DB|DESKTOP\.INI|\.DS_STORE)$/i.test(normalized)
+        || isPromo) return true;
+      if (ext && rules?.extraExtensions?.has(ext) && !splitVolume && this.archivePart(name) == null
+        && !this.archiveMatchesCode(name, code) && !this.archiveHasForeignCode(name, code, { ignoreAdTokens: true })) return true;
+      // In a freshly created single-movie task directory, small unknown or
+      // extensionless package leftovers (<= 50 MiB, e.g. README, 说明) are
+      // clutter; large or unsized unknown payloads remain protected.
+      if (!hasValidSize || size > this.TASK_UNKNOWN_MAX_BYTES) return false;
+      if (splitVolume || this.archivePart(name) != null) return false;
+      return !this.archiveMatchesCode(name, code) && !this.archiveHasForeignCode(name, code, { ignoreAdTokens: true });
+    }
     if (this.archiveHasForeignCode(name, code) || this.archiveSubtitle(file) || /\.(nfo|jpe?g|png|webp)$/i.test(name)) return false;
     const advert = /广告|廣告|推广|推廣|宣传|宣傳|最新地址|下载地址|下载说明|下载必看|网址|免責|免责|read[ ._-]*me|advert|promotion|website/i;
-    if (this.archiveVideo(file)) {
+    if (isVideo) {
       const size = Number(file.s ?? file.size);
       const mainSizes = videos.map((video) => Number(video.s ?? video.size)).filter((value) => Number.isFinite(value) && value > 0);
       // Match only confirmed promotional basenames, including spaced release variants.
       const stem = this.archiveText(name).replace(/\.[^.]+$/, "").replace(/[\s._-]+/g, "");
       const knownPromo = /^(?:社[区區]最新情[报報]|台妹[子在]?[线線]上[现現][场場]直播各式花式表演)$/.test(stem);
-      // Broader cleanup is limited to this freshly created, verified offline task.
-      const taskExtra = trustedTask && !this.archiveMatchesCode(name, code) && this.archivePart(name) == null;
-      const limit = (trustedTask ? 150 : 64) * 1024 * 1024;
-      return (taskExtra || knownPromo || /(?:^|[^a-z])(?:sample|trailer|advert)(?:$|[^a-z])|广告|廣告|预告|預告|试看|試看/i.test(name))
-        && size > 0 && mainSizes.length > 0 && size <= Math.min(limit, Math.min(...mainSizes) * 0.05);
+      return (knownPromo || /(?:^|[^a-z])(?:sample|trailer|advert)(?:$|[^a-z])|广告|廣告|预告|預告|试看|試看/i.test(name))
+        && size > 0 && mainSizes.length > 0 && size <= Math.min(64 * 1024 ** 2, Math.min(...mainSizes) * 0.05);
     }
     if (this.archiveMatchesCode(name, code)) return false;
     if (/^(?:thumbs\.db|desktop\.ini|\.ds_store)$/i.test(name)) return true;
@@ -905,13 +1228,24 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     if (/\.(html?|mhtml?|txt|md|pdf|docx?|rtf)$/i.test(name)) return advert.test(name) || /^(?:index|说明|說明|必看)\./i.test(name);
     return /\.(zip|rar|7z)$/i.test(name) && advert.test(name) && !/(?:part\d+|\.\d{3})\./i.test(name);
   }
-  static archiveSourcePlan(scope, tree, videos, files, code, trusted = false) {
+  static archiveSourcePlan(scope, tree, videos, files, code, trusted = false, cleanupOptions) {
     const keepIds = new Set(files.map((file) => this.archiveId(file.fid)));
-    const entries = [...tree.files, ...[...tree.folders.values()].map((folder) => folder.path.at(-1))];
+    const remaining = tree.files.filter((file) => !keepIds.has(this.archiveId(file.fid)));
+    const rules = trusted ? this.archiveTaskRules(cleanupOptions) : null;
+    const candidates = remaining.filter((file) => this.archiveJunk(file, videos, code, trusted, rules));
+    const retainedCount = remaining.length - candidates.length;
     const rootName = this.archiveName(tree.root.path.at(-1));
     const plan = { scope, tree, videos, files, code, trusted, keepIds, type: "unknown", reason: "源目录无法确认为本片专属目录",
       candidates: [], attemptedFiles: new Set(), attemptedFolders: new Set(), removedFiles: new Set(), removedFolders: new Set() };
-    if (entries.some((entry) => this.archiveHasForeignCode(this.archiveName(entry), code))) {
+    const foreign = (entry, ignoreAdTokens = false) => this.archiveHasForeignCode(this.archiveName(entry), code, { ignoreAdTokens });
+    const foreignFolders = new Set([...tree.folders].filter(([, folder]) => foreign(folder.path.at(-1), trusted)).map(([cid]) => cid));
+    const candidateIds = new Set(candidates.map((file) => file.fid));
+    // Check foreign folder names on the paths of non-promo videos and retained files in a fresh task.
+    const mixedFiles = tree.files.some((file) => {
+      if (trusted && candidateIds.has(file.fid) && (!this.archiveVideo(file) || this.archiveIsPromo(this.archiveName(file)))) return false;
+      return foreign(file, trusted) || (foreignFolders.size > 0 && tree.folders.get(file.cid)?.ids.some((id) => foreignFolders.has(id)));
+    });
+    if (mixedFiles || (trusted ? foreignFolders.has(scope.cid) : foreignFolders.size > 0)) {
       this.archiveSharedSource(scope.cid, true);
       return { ...plan, type: "mixed", reason: "源目录包含其他作品，未清理" };
     }
@@ -919,34 +1253,55 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     if (scope.cid === "0" || scope.ids.length < 2 || /^(?:根目录|网盘|115|演员|番号)$/i.test(rootName)
       || /合集|合辑|混放|作品集|收藏|(?:^|\W)(?:collection|downloads?|actors?|movies)(?:$|\W)/i.test(rootName)) return plan;
     if (!trusted && !this.archiveMatchesCode(rootName, code)) return plan;
-    const remaining = tree.files.filter((file) => !keepIds.has(this.archiveId(file.fid)));
-    if (remaining.some((file) => !this.archiveJunk(file, videos, code, trusted))) return { ...plan, reason: "存在其他版本或归属不明的文件，未清理" };
+    if (!trusted && retainedCount) return { ...plan, reason: "存在其他版本或归属不明的文件，未清理" };
     if (!trusted && [...tree.folders].some(([cid, folder]) => cid !== scope.cid
       && !this.archiveMatchesCode(this.archiveName(folder.path.at(-1)), code)
       && !/^(?:samples?|trailers?|subs?|subtitles?|字幕|广告|廣告|推广|推廣|说明|說明)$/i.test(this.archiveName(folder.path.at(-1))))) return plan;
-    return { ...plan, type: "single", reason: "已确认本片专属目录", candidates: remaining };
+    return { ...plan, type: "single", reason: "已确认本片专属目录", candidates, retainedCount };
   }
   static async archiveReadSource(cid) {
     const root = await this.archiveDirectory(cid);
     const scope = { cid: this.archiveId(cid), ids: root.ids, protectedIds: new Set(root.ids.slice(0, -1)) };
     return { scope, tree: await this.archiveTree(scope) };
   }
-  static async archiveVerifyFiles(files, cid) {
-    const directory = await this.archiveDirectory(cid);
+  static archiveRetryDelay(attempt) {
+    const base = Math.min(Math.max(0, Number(this.MUTATION_GAP) || 0), 500);
+    return base ? base * (attempt + 1) : 0;
+  }
+  static archiveVerifyDirectoryFiles(directory, files, cid) {
+    cid = this.archiveId(cid);
     for (const expected of files) {
       const actual = directory.data.find((file) => this.archiveId(file.fid) === this.archiveId(expected.fid));
       if (!(Number(expected.s ?? expected.size) > 0) || !actual
-        || this.archiveFileStamp({ ...actual, cid: this.archiveId(cid) }) !== this.archiveFileStamp({ ...expected, cid: this.archiveId(cid) })) {
+        || this.archiveFileStamp({ ...actual, cid }) !== this.archiveFileStamp({ ...expected, cid })) {
         throw this.archiveFailure("归档文件的位置、名称、大小或哈希尚未核实");
       }
     }
     return directory;
   }
+  static async archiveVerifyFiles(files, cid, retry = false) {
+    const attempts = retry ? 4 : 1;
+    let lastError;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt) {
+        const delay = this.archiveRetryDelay(attempt - 1);
+        if (delay) await this.archiveWait(delay);
+      }
+      try {
+        return this.archiveVerifyDirectoryFiles(await this.archiveDirectory(cid), files, cid);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
+  }
   static archiveCheckCleanupTree(plan, tree, archivedFiles, targetCid) {
     const expected = new Map(plan.tree.files.filter((file) => !plan.keepIds.has(file.fid)).map((file) => [file.fid, file]));
     if (targetCid === plan.scope.cid) archivedFiles.forEach((file) => expected.set(file.fid, file));
     for (const file of tree.files) {
-      if (!expected.has(file.fid) || this.archiveFileStamp(file) !== this.archiveFileStamp(expected.get(file.fid))) throw this.archiveFailure("源目录内容已变化，未继续清理");
+      const original = expected.get(file.fid);
+      if (!original || this.archiveFileStamp(file) !== this.archiveFileStamp(original)
+        || (plan.trusted && this.archiveVideo(file) !== this.archiveVideo(original))) throw this.archiveFailure("源目录内容已变化，未继续清理");
     }
     for (const [fid] of expected) {
       if (!tree.files.some((file) => file.fid === fid)) {
@@ -954,12 +1309,19 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
         plan.removedFiles.add(fid);
       }
     }
+    const originalRootName = this.archiveName(plan.tree.root.path.at(-1));
     for (const [cid, folder] of tree.folders) {
       const original = plan.tree.folders.get(cid);
       if (!original || folder.ids.join("/") !== original.ids.join("/")) throw this.archiveFailure("源目录结构已变化，未继续清理");
-      const expectedNames = original.path.map((part) => this.archiveId(part.cid ?? part.file_id ?? part.id) === plan.scope.cid && plan.rootName
-        ? plan.rootName : this.archiveName(part));
-      if (folder.path.some((part, index) => this.archiveName(part) !== expectedNames[index])) throw this.archiveFailure("源目录路径已变化，未继续清理");
+      if (folder.path.some((part, index) => {
+        const partId = this.archiveId(part.cid ?? part.file_id ?? part.id);
+        const actualName = this.archiveName(part);
+        if (plan.trusted && partId === plan.scope.cid && (actualName === originalRootName || (plan.rootName && actualName === plan.rootName))) {
+          return false;
+        }
+        const expectedName = partId === plan.scope.cid && plan.rootName ? plan.rootName : this.archiveName(original.path[index]);
+        return actualName !== expectedName;
+      })) throw this.archiveFailure("源目录路径已变化，未继续清理");
     }
     for (const cid of plan.tree.folders.keys()) {
       if (!tree.folders.has(cid)) {
@@ -982,52 +1344,137 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     const result = (status, reason) => ({ status, reason, count: plan.removedFiles.size, sourceCid: plan.scope.cid });
     if (plan.type !== "single") return result("skipped", plan.reason);
     try {
-      const target = await this.archiveVerifyFiles(archivedFiles, targetCid);
-      if ((removeRoot && (target.ids.includes(plan.scope.cid) || plan.scope.ids.includes(targetCid)))
-        || this.archiveSharedSource(plan.scope.cid)) return result("skipped", "源目录属于受保护范围，未清理");
+      if (this.archiveSharedSource(plan.scope.cid)) return result("skipped", "源目录属于受保护范围，未清理");
+      if (removeRoot) {
+        const target = await this.archiveVerifyFiles(archivedFiles, targetCid);
+        if (target.ids.includes(plan.scope.cid) || plan.scope.ids.includes(targetCid)) {
+          return result("skipped", "源目录属于受保护范围，未清理");
+        }
+      }
       const scan = async () => {
-        await this.archiveVerifyFiles(archivedFiles, targetCid);
+        if (targetCid !== plan.scope.cid) await this.archiveVerifyFiles(archivedFiles, targetCid);
         const tree = await this.archiveTree(plan.scope);
+        if (targetCid === plan.scope.cid) this.archiveVerifyDirectoryFiles(tree.root, archivedFiles, targetCid);
         this.archiveCheckCleanupTree(plan, tree, archivedFiles, targetCid);
         return tree;
       };
-      await scan();
+      const confirmAfterDelete = async (predicate, failureMessage) => {
+        let lastError;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (attempt) {
+            const delay = this.archiveRetryDelay(attempt - 1);
+            if (delay) await this.archiveWait(delay);
+          }
+          try {
+            const after = await scan();
+            if (predicate(after)) return after;
+            lastError = this.archiveFailure(failureMessage);
+          } catch (error) {
+            if (!/目录列表不完整/.test(error?.message || "")) throw error;
+            lastError = error;
+          }
+        }
+        throw lastError || this.archiveFailure(failureMessage);
+      };
+      let tree = await scan();
+      const candidateIds = new Set(plan.candidates.map((file) => file.fid));
+      // For a freshly created isolated offline task, delete any child folder
+      // whose verified subtree contains zero kept files and zero retained files
+      // in a single recycle-bin call instead of hammering 115 file by file.
+      if (plan.trusted && !removeRoot) {
+        const blockedFolders = new Set([plan.scope.cid]);
+        for (const file of tree.files) {
+          if (plan.keepIds.has(file.fid) || !candidateIds.has(file.fid)) {
+            tree.folders.get(file.cid)?.ids.forEach((id) => blockedFolders.add(id));
+          }
+        }
+        const disposable = [...tree.folders.entries()]
+          .filter(([cid]) => cid !== plan.scope.cid && !blockedFolders.has(cid) && !plan.scope.protectedIds.has(cid) && !plan.removedFolders.has(cid));
+        const disposableSet = new Set(disposable.map(([cid]) => cid));
+        const topDisposable = disposable.filter(([, folder]) => !disposableSet.has(folder.ids.at(-2)));
+        const folderGroups = new Map();
+        for (const [cid, folder] of topDisposable) {
+          const parentCid = folder.ids.at(-2);
+          if (!parentCid || !tree.folders.has(parentCid)) continue;
+          if (!folderGroups.has(parentCid)) folderGroups.set(parentCid, []);
+          folderGroups.get(parentCid).push([cid, folder]);
+        }
+        for (const [parentCid, entries] of folderGroups) {
+          const active = entries.filter(([cid]) => tree.folders.has(cid));
+          if (!active.length) continue;
+          const removeFolderIds = active.map(([cid]) => cid);
+          const subtreeFolders = [...tree.folders.entries()]
+            .filter(([, folder]) => removeFolderIds.some((id) => folder.ids.includes(id)));
+          const subtreeFolderSet = new Set(subtreeFolders.map(([cid]) => cid));
+          const subtreeFiles = tree.files.filter((file) => subtreeFolderSet.has(file.cid));
+          if (subtreeFiles.some((file) => plan.keepIds.has(file.fid) || !candidateIds.has(file.fid))) {
+            throw this.archiveFailure("源目录内容已变化，未继续清理");
+          }
+          this.archiveAudit(plan, [
+            ...active.map(([cid, folder]) => ({ cid, n: this.archiveName(folder.path.at(-1)) })),
+            ...subtreeFiles,
+          ]);
+          subtreeFolderSet.forEach((cid) => plan.attemptedFolders.add(cid));
+          subtreeFiles.forEach((file) => plan.attemptedFiles.add(file.fid));
+          this.archiveAck(await this.rbDelete(removeFolderIds, parentCid), "移除本次任务多余目录");
+          tree = await confirmAfterDelete(
+            (after) => removeFolderIds.every((cid) => !after.folders.has(cid))
+              && subtreeFiles.every((file) => !after.files.some((actual) => actual.fid === file.fid)),
+            "多余目录删除结果尚未确认",
+          );
+        }
+      }
       const groups = new Map();
       for (const file of plan.candidates) {
-        if (!plan.removedFiles.has(file.fid)) {
+        if (!plan.removedFiles.has(file.fid) && tree.files.some((actual) => actual.fid === file.fid)) {
           if (!groups.has(file.cid)) groups.set(file.cid, []);
           groups.get(file.cid).push(file);
         }
       }
       for (const [cid, files] of groups) {
-        await scan();
-        this.archiveAudit(plan, files);
-        files.forEach((file) => plan.attemptedFiles.add(file.fid));
-        this.archiveAck(await this.rbDelete(files.map((file) => file.fid), cid), "清理已确认垃圾");
-        const after = await scan();
-        if (files.some((file) => after.files.some((actual) => actual.fid === file.fid))) throw this.archiveFailure("垃圾删除结果尚未确认");
+        const activeFiles = files.filter((file) => tree.files.some((actual) => actual.fid === file.fid));
+        if (!activeFiles.length) continue;
+        this.archiveAudit(plan, activeFiles);
+        activeFiles.forEach((file) => plan.attemptedFiles.add(file.fid));
+        this.archiveAck(await this.rbDelete(activeFiles.map((file) => file.fid), cid), "清理已确认垃圾");
+        tree = await confirmAfterDelete(
+          (after) => activeFiles.every((file) => !after.files.some((actual) => actual.fid === file.fid)),
+          "垃圾删除结果尚未确认",
+        );
       }
       const folders = [...plan.tree.folders].sort((a, b) => b[1].ids.length - a[1].ids.length);
       for (const [cid, folder] of folders) {
-        if ((!removeRoot && cid === plan.scope.cid) || plan.removedFolders.has(cid)) continue;
-        const tree = await scan();
+        if ((!removeRoot && cid === plan.scope.cid) || plan.removedFolders.has(cid) || !tree.folders.has(cid)) continue;
         const current = tree.folders.get(cid);
         if (!current || current.data.length || Number(current.count) !== 0) continue;
         this.archiveAudit(plan, [{ cid, n: this.archiveName(folder.path.at(-1)) }]);
         plan.attemptedFolders.add(cid);
         this.archiveAck(await this.rbDelete([cid], folder.ids.at(-2)), "移除已确认空目录");
         if (cid === plan.scope.cid) {
-          const parent = await this.archiveDirectory(folder.ids.at(-2));
-          if (parent.data.some((entry) => this.archiveId(entry.cid || entry.fid) === cid)) throw this.archiveFailure("空目录删除结果尚未确认");
+          let confirmed = false;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            if (attempt) {
+              const delay = this.archiveRetryDelay(attempt - 1);
+              if (delay) await this.archiveWait(delay);
+            }
+            const parent = await this.archiveDirectory(folder.ids.at(-2));
+            if (!parent.data.some((entry) => this.archiveId(entry.cid || entry.fid) === cid)) {
+              confirmed = true;
+              break;
+            }
+          }
+          if (!confirmed) throw this.archiveFailure("空目录删除结果尚未确认");
           plan.removedFolders.add(cid);
           return result("cleaned", "已清理垃圾并移除源目录");
         }
-        const after = await scan();
-        if (after.folders.has(cid)) throw this.archiveFailure("空子目录删除结果尚未确认");
+        tree = await confirmAfterDelete((after) => !after.folders.has(cid), "空子目录删除结果尚未确认");
       }
+      if (plan.retainedCount) return result("partial", "已清理 " + plan.removedFiles.size + " 个附带文件，保留 " + plan.retainedCount + " 个文件");
       return result("cleaned", "已清理本片目录中的垃圾");
     } catch (error) {
-      return result("failed", error?.message || "源目录清理失败");
+      const failed = result("failed", error?.message || "源目录清理失败");
+      console.warn?.("[115.archive.cleanup]", failed);
+      return failed;
     }
   }
   static async archiveDirectory(cid, expectedPath) {
@@ -1035,23 +1482,40 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     if (!cid) throw this.archiveFailure("目录 ID 缺失");
     const result = await this.filesAll(cid);
     if (!result || (result.state !== true && result.state !== 1) || !Array.isArray(result.data) || !Array.isArray(result.path)) {
-      throw this.archiveFailure("目录内容或路径无法验证");
+      throw this.archiveFailure("目录内容或路径无法验证", result);
     }
     const ids = result.path.map((part) => this.archiveId(part.cid ?? part.file_id ?? part.id));
     if (!ids.length || ids.some((id) => !id) || new Set(ids).size !== ids.length || ids.at(-1) !== cid) {
-      throw this.archiveFailure("目录路径与 ID 不一致");
+      throw this.archiveFailure("目录路径与 ID 不一致", result);
     }
     if (expectedPath && (ids.length !== expectedPath.length || ids.some((id, index) => id !== expectedPath[index]))) {
-      throw this.archiveFailure("目录不在本次隔离范围内");
+      throw this.archiveFailure("目录不在本次隔离范围内", result);
     }
     if (result.count == null || !/^\d+$/.test(String(result.count)) || Number(result.count) !== result.data.length) {
-      throw this.archiveFailure("目录列表不完整");
+      throw this.archiveFailure("目录列表不完整", result);
+    }
+    return { ...result, ids };
+  }
+  static async archiveParentDirectory(cid, expectedPath) {
+    cid = this.archiveId(cid);
+    if (!cid) throw this.archiveFailure("目录 ID 缺失");
+    const isLegacyFilesAll = !this.FILES_ALL_PAGINATED && typeof this.files === "function" && String(this.filesAll).includes("count > page_size");
+    const result = isLegacyFilesAll ? await this.files(cid, { limit: 1 }) : await this.filesAll(cid, { limit: 1, pathOnly: true });
+    if (!result || (result.state !== true && result.state !== 1) || !Array.isArray(result.path)) {
+      throw this.archiveFailure("目录内容或路径无法验证", result);
+    }
+    const ids = result.path.map((part) => this.archiveId(part.cid ?? part.file_id ?? part.id));
+    if (!ids.length || ids.some((id) => !id) || new Set(ids).size !== ids.length || ids.at(-1) !== cid) {
+      throw this.archiveFailure("目录路径与 ID 不一致", result);
+    }
+    if (expectedPath && (ids.length !== expectedPath.length || ids.some((id, index) => id !== expectedPath[index]))) {
+      throw this.archiveFailure("目录不在本次隔离范围内", result);
     }
     return { ...result, ids };
   }
   static async createArchiveScope(parentCid, code) {
     parentCid = this.archiveId(parentCid);
-    const parent = await this.archiveDirectory(parentCid);
+    const parent = await this.archiveParentDirectory(parentCid);
     const name = String(code || "影片").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80) + ".离线-" + crypto.randomUUID();
     const created = this.archiveAck(await this.filesAdd(name, parentCid), "创建独立任务目录");
     const cid = this.archiveId(created.cid ?? created.data?.cid);
@@ -1096,7 +1560,7 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
   }
   static archiveVideo(file) {
     return Number(file.iv) === 1 || Number(file.type) === 4
-      || /^(mp4|mkv|avi|wmv|mov|flv|ts|m2ts|m4v|webm|rmvb|mpg|mpeg|vob)$/i.test(file.ico || String(file.n).split(".").at(-1));
+      || this.ARCHIVE_VIDEO_EXTENSION.test("." + file.ico) || this.ARCHIVE_VIDEO_EXTENSION.test(this.archiveText(this.archiveName(file)).trim());
   }
   static archiveWait(interval = 3000) { return new Promise((resolve) => setTimeout(resolve, interval)); }
   static archiveCompletedFile(tree, url) {
@@ -1122,14 +1586,14 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     for (let index = 0; index < checks; index++) {
       if (index) await this.archiveWait(waitMs);
       const response = await this.lixianTaskLists();
-      if (response?.state === false || !Array.isArray(response?.tasks)) throw this.archiveFailure("任务列表无法验证");
+      if (response?.state === false || !Array.isArray(response?.tasks)) throw this.archiveFailure("任务列表无法验证", response);
       const tasks = response.tasks.filter((item) => item && typeof item === "object");
       const matchesHash = (item) => hash && typeof item.info_hash === "string" && item.info_hash.trim().toLowerCase() === hash;
       const identifiesScope = (item) => this.archiveId(item.wp_path_id) === scope.cid || this.archiveId(item.file_id) === scope.cid;
       const pages = Math.min(20, Math.max(1, Math.floor(Number(response.page_count) || 1)));
       for (let page = 2; page <= pages && !tasks.some((item) => matchesHash(item) || (!hash && identifiesScope(item))); page++) {
         const next = await this.lixianTaskLists(page);
-        if (next?.state === false || !Array.isArray(next?.tasks)) throw this.archiveFailure("任务列表分页无法验证");
+        if (next?.state === false || !Array.isArray(next?.tasks)) throw this.archiveFailure("任务列表分页无法验证", next);
         tasks.push(...next.tasks.filter((item) => item && typeof item === "object"));
       }
       let task = tasks.find(matchesHash);
@@ -1189,21 +1653,25 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     const knownIds = new Set([...verified.tree.folders.keys(), ...verified.tree.files.map((file) => file.fid)]);
     const videoIds = videos.map((file) => file.fid);
     const keepIds = [...new Set([...videoIds, ...attachments.map((file) => file.fid)])];
-    const plan = this.archiveSourcePlan(scope, verified.tree, videos, [...videos, ...attachments], code, true);
+    const plan = this.archiveSourcePlan(scope, verified.tree, videos, [...videos, ...attachments], code, true, options.cleanupOptions);
     let tree = await this.archiveTree(scope);
     this.archiveCheckCleanupTree(plan, tree, plan.files, scope.cid);
     let files = this.archiveOwned(scope, tree, keepIds, knownIds);
     const moveIds = files.filter((file) => file.cid !== scope.cid).map((file) => file.fid);
     if (moveIds.length) {
       this.archiveAck(await this.filesMove(moveIds, scope.cid), "移动本次任务文件");
-      tree = await this.archiveTree(scope);
-      files = this.archiveOwned(scope, tree, keepIds, knownIds);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) {
+          const delay = this.archiveRetryDelay(attempt - 1);
+          if (delay) await this.archiveWait(delay);
+        }
+        tree = await this.archiveTree(scope);
+        files = this.archiveOwned(scope, tree, keepIds, knownIds);
+        if (!files.some((file) => file.cid !== scope.cid)) break;
+      }
       if (files.some((file) => file.cid !== scope.cid)) throw this.archiveFailure("文件移动后位置未确认");
     }
-    await this.archiveVerifyFiles(files, scope.cid);
-    tree = await this.archiveTree(scope);
-    files = this.archiveOwned(scope, tree, keepIds, knownIds);
-    if (files.some((file) => file.cid !== scope.cid)) throw this.archiveFailure("重命名前文件目录发生变化");
+    this.archiveVerifyDirectoryFiles(tree.root, files, scope.cid);
     let syncedVideos = files.filter((file) => videoIds.includes(file.fid));
     try { onMatch?.({ cid: scope.cid, files: syncedVideos, realPath: "", hasCover: false, subtitleFiles: [] }); }
     catch (error) { console.warn("[Req115.archive.onMatch]", error?.message); }
@@ -1224,7 +1692,7 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     }
     const archivedFiles = files.map((file) => ({ ...file, n: names[file.fid] || file.n }));
     plan.rootName = names[scope.cid];
-    await this.archiveVerifyFiles(archivedFiles, scope.cid);
+    await this.archiveVerifyFiles(archivedFiles, scope.cid, true);
     const cleanup = clean ? await this.archiveCleanSource(plan, { targetCid: scope.cid, archivedFiles, removeRoot: false })
       : { status: "skipped", reason: "清理已关闭", count: 0 };
     let hasCover = false;
@@ -1260,7 +1728,7 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
         if (!result?.state) {
           const message = result?.error_msg || "115 未确认离线任务提交";
           if (Number(result?.errcode) === 10008) continue;
-          if (Number(result?.errcode) === 911) {
+          if (Number(result?.errcode) === 911 || this.isRiskError?.(result) || this.isRiskResponse?.(result)) {
             this.pauseMutations(message);
             return { status: "warn", msg: message, currIdx: index };
           }

@@ -96,11 +96,16 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
   }
 
   static async resolveMetadata(req115, cid) {
-    if (!req115 || !cid) return "";
-    const res = await req115.files(cid, { limit: 1150 });
-    const files = res?.data || [];
+    if (!req115 || !cid) throw new Error("缺少目录 ID");
+    const res = typeof req115.filesAll === "function" && req115.FILES_ALL_PAGINATED
+      ? await req115.filesAll(cid)
+      : await req115.files(cid, { limit: 1150 });
+    if (!res || res.state === false || res.state === 0 || !Array.isArray(res.data)) {
+      throw this.requestError("读取目录信息失败", res);
+    }
+    const files = res.data;
     return {
-      realPath: this.formatPathParts(res?.path || []),
+      realPath: this.formatPathParts(res.path || []),
       hasCover: this.hasCoverFile(files),
       subtitleFiles: files.filter((file) => this.subtitleFileReg.test(file.n || file.name || file.file_name || "")),
     };
@@ -192,9 +197,11 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
     // Metadata requests used to fan out with Promise.all.  A fresh card may
     // contain several folders, so resolve them one by one instead.
     for (const cid of cids) {
-      const metadataItem = await this.getMetadata(req115, cid)
-        .catch(() => ({ realPath: "", hasCover: false, subtitleFiles: [] }));
-      metadata.set(cid, metadataItem);
+      try {
+        metadata.set(cid, await this.getMetadata(req115, cid));
+      } catch (_) {
+        metadata.set(cid, null);
+      }
     }
 
     for (const item of items) {
@@ -497,33 +504,107 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
     return req115.queueMutation("重命名", () => this.renameMatchedNow({ req115, ...args }), queueOptions);
   }
 
-  static async renameMatchedNow({ req115, item, details }) {
+  static async renameMatchedNow({ req115, item, details = {} }) {
     const file = this.normalizeFile(item);
     const videos = this.getBundleMembers(item);
-    const { data: srts = [] } = await req115.filesAllSRTs(file.cid).catch(() => ({ data: [] }));
+    let source = null;
+    if (typeof req115.archiveReadSource === "function") {
+      try { source = await req115.archiveReadSource(file.cid); } catch (_) { source = null; }
+    }
+    let srts = [];
+    if (source?.tree?.files) {
+      srts = source.tree.files.filter((entry) => String(entry.cid) === String(file.cid)
+        && this.subtitleFileReg.test(entry.n || entry.name || entry.file_name || ""));
+    } else if (typeof req115.filesAllSRTs === "function") {
+      const res = await req115.filesAllSRTs(file.cid).catch(() => ({ data: [] }));
+      srts = Array.isArray(res?.data) ? res.data : [];
+    }
     const subtitles = srts.filter((srt) => videos.some((video) => this.belongsToVideoSubtitleFile(video, srt, details)));
     const files = [...videos, ...subtitles.map((srt) => this.normalizeFile(srt))];
     const rename = this.buildRename(details, videos);
 
-    await req115.handleRename(files, file.cid, {
+    let folderRenamed = false;
+    if (source && typeof req115.archiveSourcePlan === "function" && details?.code) {
+      const plan = req115.archiveSourcePlan(source.scope, source.tree, videos, files, details.code);
+      folderRenamed = plan?.type === "single";
+    }
+
+    const renameOptions = {
       rename,
       renameTxt: { zh: " [中文]", crack: "", no: ".${no}", sep: "-" },
       zh: false,
       crack: false,
-    });
+    };
+    let renameObj = null;
+    let response;
+    if (typeof req115.buildRenameObject === "function" && typeof req115.filesBatchRename === "function") {
+      renameObj = req115.buildRenameObject(files, file.cid, renameOptions);
+      if (!folderRenamed) delete renameObj[file.cid];
+      if (!Object.keys(renameObj).length) throw new Error("没有可重命名的文件");
+      response = await req115.filesBatchRename(renameObj);
+    } else {
+      if (!folderRenamed) throw new Error("安全保护：当前依赖版本不支持仅重命名影片文件，请更新 Req115 后重试");
+      response = await req115.handleRename(files, file.cid, renameOptions);
+    }
+    if (response?.state !== true && response?.state !== 1) throw this.requestError("重命名失败", response);
+    this.metadataCache.delete(String(file.cid));
 
-    return { file, rename };
+    return { file, rename, folderRenamed, renameObj };
   }
 
   static deleteMatched({ req115, queueOptions, ...args }) {
     return req115.queueMutation(args.action === "delf" ? "删除文件夹" : "删除文件", () => this.deleteMatchedNow({ req115, ...args }), queueOptions);
   }
 
-  static async deleteMatchedNow({ req115, item, action }) {
+  static async deleteMatchedNow({ req115, item, action, details = {} }) {
     const file = this.normalizeFile(item);
     const videos = this.getBundleMembers(item);
-    const response = await req115.rbDelete(action === "delf" ? [file.cid] : videos.map((video) => video.fid), file.cid);
-    if (!response || response.state === false) throw this.requestError("删除失败", response);
+    let response;
+    if (action === "delf") {
+      const cid = String(file.cid || "").trim();
+      if (!cid || cid === "0") throw new Error("安全保护：不能删除根目录或无效目录");
+      if (typeof req115.archiveReadSource !== "function" || typeof req115.archiveDirectory !== "function") {
+        throw new Error("请更新 Req115 归档依赖后刷新页面再删除文件夹");
+      }
+      const { scope, tree } = await req115.archiveReadSource(cid);
+      if (!scope?.ids || scope.ids.length < 2) {
+        throw new Error("安全保护：无法确认该目录的父目录，已停止删除文件夹");
+      }
+      const parentCid = String(scope.ids.at(-2) || "");
+      if (!parentCid) throw new Error("安全保护：无法确认父目录 ID，已停止删除文件夹");
+      const rootName = req115.archiveName(tree.root.path.at(-1));
+      const parentName = req115.archiveName(tree.root.path.at(-2));
+      const code = details?.code || "";
+      if (/^(?:根目录|网盘|115|演员|番号|云下载|115闪推)$/i.test(rootName)
+        || /合集|合辑|混放|作品集|收藏|(?:^|\W)(?:collection|downloads?|actors?|movies)(?:$|\W)/i.test(rootName)
+        || (/^(?:演员|番号)$/i.test(parentName) && (!code || !req115.archiveMatchesCode(rootName, code)))) {
+        throw new Error(`安全保护：目录“${rootName}”属于系统或共享容器目录，禁止整目录删除，请改用“删除文件”`);
+      }
+      if (req115.archiveSharedSource?.(cid)) {
+        throw new Error("安全保护：该目录已标记为共享/混放目录，禁止整目录删除，请改用“删除文件”");
+      }
+      const selectedFids = new Set(videos.map((video) => String(video.fid)));
+      const hasForeignFile = tree.files.some((entry) => {
+        if (selectedFids.has(String(entry.fid))) return false;
+        const name = req115.archiveName(entry);
+        if (code && req115.archiveHasForeignCode(name, code)) return true;
+        if (req115.archiveVideo(entry) && (!code || !req115.archiveMatchesCode(name, code))) return true;
+        return false;
+      });
+      const hasForeignSubfolder = [...tree.folders].some(([folderId, folder]) => folderId !== cid
+        && code && req115.archiveHasForeignCode(req115.archiveName(folder.path.at(-1)), code));
+      if (hasForeignFile || hasForeignSubfolder) {
+        req115.archiveSharedSource?.(cid, true);
+        throw new Error("安全保护：该目录包含其他影片，禁止整目录删除，请改用“删除文件”");
+      }
+      response = await req115.rbDelete([cid], parentCid);
+    } else {
+      const fids = videos.map((video) => video.fid).filter(Boolean);
+      if (!fids.length) throw new Error("未找到可删除的文件");
+      response = await req115.rbDelete(fids, file.cid);
+    }
+    if (response?.state !== true && response?.state !== 1) throw this.requestError("删除失败", response);
+    this.metadataCache.delete(String(file.cid));
     return response;
   }
 
@@ -553,7 +634,7 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
       if (!req115) return;
       const itemNode = actionBtn.closest(".zymatch-item");
       if (itemNode?.dataset.offlineFinalizing === "1") {
-        grant?.notify?.({ status: "info", icon: "info", msg: "离线任务正在收尾，请稍后" });
+        grant?.notify?.({ status: "info", icon: "pend", msg: "离线任务正在收尾，请稍后" });
         return;
       }
       let members = [];
@@ -661,27 +742,28 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
           btn.textContent = cleanup.status === "failed" ? "重试清理" : "清理完成";
           btn.hidden = cleanup.status !== "failed";
           btn.style.display = btn.hidden ? "none" : "";
-          grant?.notify?.({ status: cleanup.status === "failed" ? "warn" : "success", icon: cleanup.status === "failed" ? "warning" : "success", msg: cleanup.reason });
+          grant?.notify?.({ status: cleanup.status === "failed" ? "warn" : "success", icon: cleanup.status === "failed" ? "warn" : "success", msg: cleanup.reason });
           return;
         } else if (action === "rename") {
-          const { file, rename } = await this.renameMatched({ req115, item, details, queueOptions });
+          const { file, rename, folderRenamed, renameObj } = await this.renameMatched({ req115, item, details, queueOptions });
           const itemDom = btn.closest(".zymatch-item");
-          const renamedVideo = `${rename}.${file.ico}`;
+          const renamedVideo = renameObj?.[file.fid] || `${rename}.${file.ico}`;
           const nameNode = itemDom?.querySelector(".x-match-name");
           if (nameNode) nameNode.textContent = renamedVideo;
           const dirNode = itemDom?.querySelector(".x-match-dir");
-          if (dirNode) dirNode.textContent = this.replaceDirectoryTail(dirNode.textContent, rename);
+          if (dirNode && folderRenamed) dirNode.textContent = this.replaceDirectoryTail(dirNode.textContent, rename);
           itemDom?.querySelectorAll("[data-n]").forEach((node) => {
             node.dataset.n = renamedVideo;
           });
           const matchNode = itemDom?.querySelector(".x-match");
           if (matchNode) matchNode.title = this.formatItemTip({ ...file, n: renamedVideo }, dirNode?.textContent);
-          const cache = options.updateCache?.("rename", item, { rename, file });
+          const cache = options.updateCache?.("rename", item, { rename, file, folderRenamed, renameObj });
           options.syncCache?.("rename", cache);
-          grant?.notify?.({ status: "success", icon: "success", msg: "操作成功" });
+          grant?.notify?.({ status: "success", icon: "success", msg: folderRenamed ? "操作成功" : "已重命名影片文件（共享目录名保留不变）" });
           return;
         } else if (action === "cover") {
           await this.uploadCover({ req115, cid: item.cid, details, strict: item.isVrBundle, queueOptions });
+          this.metadataCache.delete(String(item.cid));
           btn.classList.remove("is-info");
           btn.classList.add("is-success");
           btn.textContent = "已有封面";
@@ -690,7 +772,7 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
           const cache = options.updateCache?.("cover", item, { hasCover: true, coverError: "" });
           options.syncCache?.("cover", cache);
         } else if (action === "delv" || action === "delf") {
-          await this.deleteMatched({ req115, item, action, queueOptions });
+          await this.deleteMatched({ req115, item, action, details, queueOptions });
           const cache = options.removeFromCache?.(item, action);
           // Detail views run in the quick-view iframe.  Send the exact
           // post-delete cache snapshot back to the source card instead of
@@ -711,7 +793,7 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
         const archiveWarning = archiveCoverError || archiveResult?.archiveError || archiveResult?.cleanup?.status === "failed";
         const archiveMessage = action === "archive" ? ["已归档", archiveResult?.cleanup?.reason,
           archiveResult?.archiveError, archiveCoverError && `封面未上传：${archiveCoverError}`].filter(Boolean).join("；") : "操作成功";
-        grant?.notify?.({ status: archiveWarning ? "warn" : "success", icon: archiveWarning ? "warning" : "success", msg: archiveMessage });
+        grant?.notify?.({ status: archiveWarning ? "warn" : "success", icon: archiveWarning ? "warn" : "success", msg: archiveMessage });
         if (action === "delv" || action === "delf") {
           btn.textContent = "已删除";
           btn.setAttribute("disabled", "");

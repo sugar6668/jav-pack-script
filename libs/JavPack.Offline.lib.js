@@ -25,7 +25,8 @@ class Offline {
   static defaultVerifyOptions = {
     filter: ({ s }) => s > 157286400,
     clean: true,
-    max: 10,
+    max: 41,
+    interval: 3000,
   };
 
   static defaultRenameTxt = {

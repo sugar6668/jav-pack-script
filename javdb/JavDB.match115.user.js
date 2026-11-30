@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.match115
 // @namespace       JavDB.match115@blc
-// @version         0.0.49
+// @version         0.0.51
 // @author          blc
 // @description     115 网盘匹配
 // @match           https://javdb.com/*
@@ -80,7 +80,8 @@ const notifyMatchAction = (root, options) => {
   notice.setAttribute("aria-live", status === "error" ? "assertive" : "polite");
   notice.style.color = status === "error" ? "#b42318" : status === "warn" ? "#8a4b08" : "#22633d";
   notice.textContent = msg;
-  try { Grant.notify({ ...options, icon: options.icon === "info" ? "pend" : options.icon }); }
+  const icon = options.icon === "info" ? "pend" : options.icon === "warning" ? "warn" : options.icon;
+  try { Grant.notify({ ...options, icon }); }
   catch (error) { console.warn("[JavDB.match115.notify]", error?.message); }
 };
 // END MATCH115_ARCHIVE_COMPAT
@@ -106,8 +107,22 @@ const MATCH_QUEUE_STATUS_EVENT = "JavDB.match115.queueStatusChanged";
 const UNKNOWN_TXT = "\u672a\u68c0\u6d4b";
 const METADATA_TXT = "\u8865\u5168\u4e2d";
 const MATCH_REQUEST_TIMEOUT = 45 * 1000;
-const withMatchTimeout = (promise, message = "115 匹配请求超时") => new Promise((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error(message)), MATCH_REQUEST_TIMEOUT);
+const MATCH_SEARCH_PAGE_SIZE = 1150;
+const MATCH_SEARCH_MAX_PAGES = 50;
+const withMatchTimeout = (taskOrPromise, message = "115 匹配请求超时") => new Promise((resolve, reject) => {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = setTimeout(() => {
+    try { controller?.abort(); } catch (_) {}
+    reject(new Error(message));
+  }, MATCH_REQUEST_TIMEOUT);
+  let promise;
+  try {
+    promise = typeof taskOrPromise === "function" ? taskOrPromise(controller?.signal) : taskOrPromise;
+  } catch (err) {
+    clearTimeout(timer);
+    reject(err);
+    return;
+  }
   Promise.resolve(promise).then(
     (value) => { clearTimeout(timer); resolve(value); },
     (err) => { clearTimeout(timer); reject(err); },
@@ -116,12 +131,15 @@ const withMatchTimeout = (promise, message = "115 匹配请求超时") => new Pr
 
 // Keep this request path independent of cached versions of filesSearchAllVideos:
 // older copies put skipMatchQueue in the URL and turn failed responses into [].
-const searchMatchVideos = async (searchValue, { manual = false } = {}) => {
-  const requestPage = async (limit) => {
+const searchMatchVideos = async (searchValue, { manual = false, signal } = {}) => {
+  const requestPage = async (limit, offset = 0) => {
+    const params = { search_value: searchValue, type: 4, limit };
+    if (offset > 0) params.offset = offset;
     const response = await Req115.request({
       url: "https://webapi.115.com/files/search",
-      params: { search_value: searchValue, type: 4, ...(limit ? { limit } : {}) },
+      params,
       skipMatchQueue: manual,
+      signal,
     });
     if (!response || response.state === false || response.state === 0 || !Array.isArray(response.data)) {
       const reason = response?.error_msg || response?.message || response?.error || response?.msg || "接口没有返回有效结果";
@@ -129,16 +147,46 @@ const searchMatchVideos = async (searchValue, { manual = false } = {}) => {
     }
     return response;
   };
-  const first = await requestPage();
-  const count = Number(first.count) || 0;
-  const pageSize = Number(first.page_size) || 0;
-  if (count > pageSize && first.data.length) {
-    const full = await requestPage(count);
-    if (!full.data.length) throw new Error("115 搜索失败：分页结果为空");
-    return full.data;
+  const readCount = (response) => {
+    const raw = response.count;
+    const count = Number(raw);
+    if (raw === undefined || raw === null || raw === "" || !Number.isInteger(count) || count < 0) {
+      throw new Error("115 搜索失败：缺少有效的结果总数");
+    }
+    return count;
+  };
+  const first = await requestPage(MATCH_SEARCH_PAGE_SIZE, 0);
+  const count = readCount(first);
+  if (count < first.data.length) throw new Error("115 搜索失败：结果数量与返回文件不一致");
+  if (count === 0) return [];
+  if (!first.data.length) throw new Error("115 搜索失败：结果数量与返回文件不一致");
+  if (first.data.length >= count) return first.data;
+
+  const merged = [...first.data];
+  const seen = new Set(first.data.map((item) => String(item?.fid || "")).filter(Boolean));
+  let offset = first.data.length;
+  for (let page = 1; page < MATCH_SEARCH_MAX_PAGES && offset < count; page++) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const next = await requestPage(MATCH_SEARCH_PAGE_SIZE, offset);
+    if (!next.data.length) throw new Error("115 搜索失败：分页结果为空");
+    const nextCount = readCount(next);
+    if (nextCount < offset + next.data.length) throw new Error("115 搜索失败：结果数量与返回文件不一致");
+    let added = 0;
+    for (const item of next.data) {
+      const fid = String(item?.fid || "");
+      if (fid) {
+        if (seen.has(fid)) continue;
+        seen.add(fid);
+      }
+      merged.push(item);
+      added++;
+    }
+    if (!added) throw new Error("115 搜索失败：分页结果不完整");
+    offset += next.data.length;
+    if (offset >= nextCount) break;
   }
-  if (count > 0 && !first.data.length) throw new Error("115 搜索失败：结果数量与返回文件不一致");
-  return first.data;
+  if (merged.length < count) throw new Error("115 搜索失败：分页结果不完整");
+  return merged;
 };
 
 const isAutoMatchEnabled = () => GM_getValue(AUTO_MATCH_STORAGE_KEY, false) === true;
@@ -670,10 +718,10 @@ const getPageDetails = (dom = document) => {
     try {
       // Context-menu matching is an explicit one-card action.  It must not
       // wait behind the waterfall/recheck search coordinator.
-      const sources = await withMatchTimeout((async () => {
-        const data = await searchMatchVideos(codes.join(" "), { manual: true });
+      const sources = await withMatchTimeout(async (signal) => {
+        const data = await searchMatchVideos(codes.join(" "), { manual: true, signal });
         return enrichMetadata(extractData(data.filter((it) => regex.test(it.n))), { code, codes, regex });
-      })(), "115 \u5339\u914d\u6216\u5143\u6570\u636e\u8865\u5168\u8d85\u65f6");
+      }, "115 \u5339\u914d\u6216\u5143\u6570\u636e\u8865\u5168\u8d85\u65f6");
       if (load.dataset.uid !== UUID) return;
 
       cont.innerHTML = renderMatches(sources);
@@ -748,9 +796,17 @@ const getPageDetails = (dom = document) => {
           .map((file) => ({ n: file.n, s: file.s }));
         updated.hasSubtitle = updated.subtitleFiles.length > 0;
         updated.subtitleDetectionVersion = window.JavPackMatch115Console?.subtitleDetectionVersion;
-      } else if (operation === "rename" && String(source.fid) === String(item.fid)) {
-        const ext = changes.file?.ico || source.ico;
-        if (changes.rename && ext) updated.n = `${changes.rename}.${ext}`;
+      } else if (operation === "rename") {
+        const renamedName = changes.renameObj?.[String(source.fid)];
+        if (renamedName) {
+          updated.n = renamedName;
+        } else if (String(source.fid) === String(item.fid)) {
+          const ext = changes.file?.ico || source.ico;
+          if (changes.rename && ext) updated.n = `${changes.rename}.${ext}`;
+        }
+        if (changes.folderRenamed && changes.rename && source.realPath && window.JavPackMatch115Console?.replaceDirectoryTail) {
+          updated.realPath = window.JavPackMatch115Console.replaceDirectoryTail(source.realPath, changes.rename);
+        }
       } else if (operation === "cover") {
         updated.hasCover = Boolean(changes.hasCover);
         updated.coverError = String(changes.coverError || "");
@@ -1223,7 +1279,7 @@ const getPageDetails = (dom = document) => {
       wait[searchKey] = activePending;
       loading = true;
       try {
-        const data = await withMatchTimeout(searchMatchVideos(searchKey));
+        const data = await withMatchTimeout((signal) => searchMatchVideos(searchKey, { signal }));
         const pendingItems = (wait[searchKey] || []).filter((it) => !it.cancelled && !cancelHiddenAutoItem(it));
         if (pendingItems.length) wait[searchKey] = pendingItems;
         else delete wait[searchKey];
@@ -1373,7 +1429,10 @@ const getPageDetails = (dom = document) => {
     const details = matchBefore(node);
     if (!details) return;
     const record = MatchCache.getRecord(details.code) ?? MatchCache.getRecord(details.prefix);
-    if (!record) return renderUnknown(details);
+    if (!record) {
+      if (node.dataset.matchPending === "1" || details.target.dataset.manualMatchPending) return;
+      return renderUnknown(details);
+    }
     if (record.phase === "metadata") return renderMetadataPending(details);
     matchAfter(details, record.data);
   };
@@ -1586,8 +1645,8 @@ const getPageDetails = (dom = document) => {
     const details = { ...parsed, manual: true };
     const target = details.target;
     const fallback = MatchCache.getRecord(details.code) ?? MatchCache.getRecord(details.prefix);
-    // Force matching bypasses the automatic queue, but the old local result
-    // stays available as a safe fallback while 115 indexes the new file.
+    // Force matching bypasses the automatic queue. Keep the old local result
+    // only as a fallback if the search fails, not after a successful search.
     cancelMatchForCode(details.code);
     const requestId = crypto.randomUUID();
     target.dataset.uid = requestId;
@@ -1601,37 +1660,27 @@ const getPageDetails = (dom = document) => {
       // both the page probe queue and Req115's global match-search slot, so it
       // can run beside automatic matching or unmatched recheck.
       const data = await withMatchTimeout(
-        searchMatchVideos(details.codes.join(" "), { manual: true }),
+        (signal) => searchMatchVideos(details.codes.join(" "), { manual: true, signal }),
         "115 手动强制匹配请求超时",
       );
       if (target.dataset.uid !== requestId) return;
 
       const scoped = extractData(data.filter((item) => details.regex.test(item.n)));
       if (!scoped.length) {
-        if (fallback?.data?.length) {
-          MatchCache.set(code, fallback.data);
-          matchAfter(details, fallback.data);
-        } else {
-          MatchCache.set(code, []);
-          matchAfter(details, []);
-        }
+        MatchCache.set(code, []);
+        matchAfter(details, []);
         return;
       }
 
-      const scopedWithFallback = fallback?.data?.length
-        ? mergeOfflineSources(fallback.data, scoped)
-        : scoped;
-      MatchCache.setMetadataPending(code, scopedWithFallback);
+      MatchCache.setMetadataPending(code, scoped);
       renderMetadataPending(details);
-      let sources = scopedWithFallback;
+      let sources = scoped;
       try {
         const enriched = await withMatchTimeout(
           enrichMetadata(scoped, details),
           "115 手动强制匹配元数据补全超时",
         );
-        sources = fallback?.data?.length
-          ? mergeOfflineSources(fallback.data, enriched)
-          : enriched;
+        sources = enriched;
       } catch (err) {
         // The video hit is authoritative; metadata timeout must not leave the
         // card in a permanent pending state.

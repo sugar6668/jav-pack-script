@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.reviewKeywords
 // @namespace       JavDB.reviewKeywords.local
-// @version         0.6.1
+// @version         0.6.3
 // @description     单片与批量短评筛选，识别 ed2k/magnet 资源，联动 offline115 归档，支持增量缓存和 TXT 导出。
 // @match           https://javdb.com/*
 // @icon            https://javdb.com/favicon.ico
@@ -37,6 +37,8 @@
   const BULK_HISTORY_KEY = "JavDB.reviewKeywords.bulkHistory.v1";
   const BULK_PATH_KEY = "JavDB.reviewKeywords.bulkPath.v1";
   const BULK_DEFAULT_PATH = "115闪推/LTX破解";
+  const SINGLE_PATH_KEY = "JavDB.reviewKeywords.singlePath.v1";
+  const SINGLE_CUSTOM_KEY = "JavDB.reviewKeywords.singleCustom.v1";
   let mainPanel;
   let nextRequestAt = 0;
   let requestQueue = Promise.resolve();
@@ -53,12 +55,23 @@
       reject(new Error("请更新并启用 JavDB.offline115 0.0.15，然后重新打开页面"));
       return;
     }
+    if (type === "custom-submit" && document.documentElement.dataset.javdbReviewCustomBridge !== "1") {
+      reject(new Error("单片自定义目录需要更新并启用 JavDB.offline115 0.0.20，然后重新打开页面"));
+      return;
+    }
     const id = crypto.randomUUID();
     let timer;
+    let settled = false;
     const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       document.removeEventListener(BRIDGE_RESPONSE, listener);
       callback(value);
+    };
+    const armBulkSubmitTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(reject, new Error("批量提交 115 响应超时，请先在 115 核对结果后重试")), 90000);
     };
     const listener = (event) => {
       let response;
@@ -66,17 +79,29 @@
       if (!response || response.id !== id) return;
       if (response.kind === "accepted") {
         clearTimeout(timer);
-        if (["actions", "bulk-resolve", "bulk-status", "bulk-verify"].includes(type)) timer = setTimeout(() => finish(reject, new Error("读取 115 信息超时，请重试")), 45000);
-      } else if (response.kind === "progress" && response.state) onProgress?.(response.state);
-      else if (response.kind === "error") finish(reject, new Error(response.message));
+        if (["actions", "bulk-resolve", "bulk-status", "bulk-verify"].includes(type)) {
+          timer = setTimeout(() => finish(reject, new Error("读取 115 信息超时，请重试")), 45000);
+        } else if (type === "bulk-submit") {
+          armBulkSubmitTimer();
+        }
+      } else if (response.kind === "progress" && response.state) {
+        if (type === "bulk-submit") armBulkSubmitTimer();
+        onProgress?.(response.state);
+      } else if (response.kind === "error") finish(reject, new Error(response.message));
       else if (response.kind === "result") finish(resolve, response.result);
     };
     document.addEventListener(BRIDGE_RESPONSE, listener);
     timer = setTimeout(() => finish(reject, new Error("离线脚本没有响应，请确认两个脚本均已更新并启用")), 5000);
     document.dispatchEvent(new CustomEvent(BRIDGE_REQUEST, { detail: JSON.stringify({ id, type, movieId: movie?.id, movieUrl: movie?.url, ...data }) }));
   });
+  const normalizeSinglePath = (value) => String(value || "").trim().replace(/\\/g, "/").split("/").map((part) => part.trim()).filter(Boolean).join("/");
   const offlineContext = (movie) => {
-    if (!offlineContexts.has(movie.id)) offlineContexts.set(movie.id, { actions: null, selected: null, loading: false, error: "", jobs: new Map(), listeners: new Set() });
+    if (!offlineContexts.has(movie.id)) {
+      const saved = GM_getValue(SINGLE_PATH_KEY, "");
+      const customPath = typeof saved === "string" ? saved : "";
+      offlineContexts.set(movie.id, { actions: null, selected: null, loading: false, error: "", jobs: new Map(), listeners: new Set(),
+        customPath, customDraft: customPath, customActive: Boolean(customPath && GM_getValue(SINGLE_CUSTOM_KEY, false)), customEditing: false });
+    }
     return offlineContexts.get(movie.id);
   };
   const notifyOffline = (context) => [...context.listeners].forEach((listener) => listener());
@@ -88,22 +113,39 @@
     notifyOffline(context);
     try {
       const result = await bridgeRequest("actions", movie);
+      const previous = context.selected;
       context.actions = result.actions || [];
       context.code = result.code;
-      context.selected = context.actions.find((action) => action.actor) || context.actions[0] || null;
+      context.selected = context.actions.find((action) => action.index === previous?.index && action.idx === previous?.idx && action.dir === previous?.dir)
+        || context.actions.find((action) => action.actor) || context.actions[0] || null;
       if (!context.selected) context.error = "离线配置中没有适用于本片的归档目录";
     } catch (error) { context.error = error.message; }
     finally { context.loading = false; notifyOffline(context); }
   };
   const submitOfflineLink = async (movie, link) => {
     const context = offlineContext(movie);
-    if (!context.selected || context.jobs.get(link.key)?.pending) return;
+    const previous = context.jobs.get(link.key);
+    if (previous?.pending || context.customEditing) return;
     const action = context.selected;
-    const job = { pending: true, state: "queued", message: `准备提交到 ${action.dir}` };
+    const route = previous?.state === "pend" && previous.route ? previous.route : action && {
+      action: { index: action.index, idx: action.idx }, destination: action.dir,
+      customPath: context.customActive ? context.customPath : "",
+      url: link.url,
+    };
+    if (!route || (context.customActive && !route.customPath && previous?.state !== "pend")) return;
+    const submitUrl = route.url || link.url;
+    const job = { pending: true, state: "queued", route, message: `准备提交到 ${route.customPath || route.destination}` };
     context.jobs.set(link.key, job);
     notifyOffline(context);
     try {
-      const result = await bridgeRequest("submit", movie, { url: link.url, action: { index: action.index, idx: action.idx }, destination: action.dir }, (state) => {
+      if (route.customPath && !route.directory) {
+        if (document.documentElement.dataset.javdbReviewCustomBridge !== "1") throw new Error("单片自定义目录需要更新并启用 JavDB.offline115 0.0.20，然后重新打开页面");
+        job.message = "正在核对自定义目录";
+        notifyOffline(context);
+        route.directory = await bridgeRequest("bulk-resolve", null, { path: route.customPath });
+      }
+      const result = await bridgeRequest(route.customPath ? "custom-submit" : "submit", movie,
+        { url: submitUrl, action: route.action, destination: route.destination, ...(route.customPath ? { directory: route.directory } : {}) }, (state) => {
         job.state = state.state;
         job.message = ({ preparing: "正在读取影片资料", queued: "排队中", running: "离线中", waiting: "等待 115 下载完成", archiving: "正在整理归档", verifying: "等待 115 验证", paused: "115 操作已暂停" })[state.state] || state.state;
         notifyOffline(context);
@@ -169,9 +211,20 @@
       .map((word) => word.trim()).filter(Boolean).map((word) => [word.toLowerCase(), word])).values()];
     const escapeRegExp = (word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const matches = (text, keywords, mode) => {
-      const lower = text.toLowerCase();
+      if (!Array.isArray(keywords) || !keywords.length) return false;
+      const lower = String(text || "").toLowerCase();
       const test = (word) => lower.includes(word.toLowerCase());
       return mode === "all" ? keywords.every(test) : keywords.some(test);
+    };
+    const saveSettings = (settings) => {
+      try {
+        GM_setValue(STORE_KEY, settings);
+        return true;
+      } catch {
+        cacheWarning = "保存筛选设置失败，本次仅在当前页面生效。";
+        if (ui?.cacheWarning) ui.cacheWarning.textContent = cacheWarning;
+        return false;
+      }
     };
     const reviewKey = (review) => review.id != null ? `id:${review.id}` : JSON.stringify([review.username, review.content, review.created_at]);
     const readSettings = () => ({
@@ -471,6 +524,10 @@
           saveBulkHistory();
           ui.bulkNote.textContent = "正在核对目标目录…";
           const directory = await bridgeRequest("bulk-resolve", null, { path });
+          if (bulkStop) {
+            ui.bulkNote.textContent = "已取消提交，任务状态未修改。";
+            return;
+          }
           const ready = [];
           for (const item of chosen) {
             let job = bulkHistory.find((entry) => entry.path === path && entry.key === item.key);
@@ -799,12 +856,31 @@
         option.value = action.index + ":" + action.idx;
         select.append(option);
       });
-      if (context.selected) select.value = context.selected.index + ":" + context.selected.idx;
+      if (context.customPath) {
+        const option = element("option", "", "自定义：" + context.customPath);
+        option.value = "__custom__";
+        select.append(option);
+      }
+      if (context.selected) select.value = context.customActive ? "__custom__" : context.selected.index + ":" + context.selected.idx;
+      select.title = context.customActive ? context.customPath : context.selected?.dir || "";
       select.addEventListener("change", () => {
-        context.selected = context.actions.find((action) => action.index + ":" + action.idx === select.value);
+        context.customActive = select.value === "__custom__";
+        if (!context.customActive) context.selected = context.actions.find((action) => action.index + ":" + action.idx === select.value);
+        try { GM_setValue(SINGLE_CUSTOM_KEY, context.customActive); }
+        catch { context.error = "目录选择无法保存，下次打开时可能需要重新选择。"; }
         notifyOffline(context);
       });
       label.append(select);
+      const custom = element("button", "btn small rk-custom-toggle", "自定义");
+      custom.type = "button";
+      custom.disabled = !context.selected || context.loading;
+      custom.setAttribute("aria-expanded", String(context.customEditing));
+      custom.addEventListener("click", () => {
+        context.customEditing = !context.customEditing;
+        context.customDraft = context.customPath;
+        notifyOffline(context);
+        if (context.customEditing) ui.routeContainer.querySelector(".rk-custom-path")?.focus();
+      });
       const refresh = element("button", "btn quiet icon-only small", "");
       refresh.type = "button";
       refresh.title = context.loading ? "读取目录中…" : context.actions ? "刷新离线目录" : "读取离线目录";
@@ -812,8 +888,41 @@
       refresh.disabled = context.loading;
       refresh.append(icon("refresh"));
       refresh.addEventListener("click", () => { void loadOfflineActions(record.movie); });
-      box.append(label, element("span", "archive-hint", "本次任务使用独立子目录"), refresh);
+      box.append(label, custom, element("span", "archive-hint", "本次任务使用独立子目录"), refresh);
       if (context.error) box.append(element("span", "rk-error", context.error));
+      if (context.customEditing) {
+        const editor = element("div", "rk-custom-editor");
+        const input = element("input", "rk-custom-path");
+        input.type = "text";
+        input.maxLength = 500;
+        input.value = context.customDraft;
+        input.placeholder = "输入 115 网盘已有目录，如 115闪推/LTX破解";
+        input.setAttribute("aria-label", "自定义 115 离线目录");
+        input.addEventListener("input", () => { context.customDraft = input.value; });
+        const apply = element("button", "btn small soft rk-custom-apply", "使用目录");
+        apply.type = "button";
+        const error = element("span", "rk-error rk-custom-error");
+        const usePath = () => {
+          const path = normalizeSinglePath(input.value);
+          const parts = path.split("/");
+          if (!path || parts.length > 20 || parts.some((part) => part === "." || part === ".." || /[\x00-\x1f]/.test(part))) {
+            error.textContent = "请输入有效的 115 网盘目录路径。";
+            input.focus();
+            return;
+          }
+          try { GM_setValue(SINGLE_PATH_KEY, path); GM_setValue(SINGLE_CUSTOM_KEY, true); }
+          catch { error.textContent = "目录保存失败，请重试。"; return; }
+          context.customPath = context.customDraft = path;
+          context.customActive = true;
+          context.customEditing = false;
+          notifyOffline(context);
+        };
+        apply.addEventListener("click", usePath);
+        input.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); usePath(); } });
+        const hint = element("span", "rk-custom-hint", "目录需已存在；点击使用目录后生效，沿用所选归档配置");
+        editor.append(input, apply, hint, error);
+        box.append(editor);
+      }
       return box;
     };
     const rememberExpanded = (record, node, key) => {
@@ -852,7 +961,7 @@
         const offlineButton = element("button", "btn small offline rk-link-offline" + (job?.state === "success" ? " is-done" : ""), label);
         offlineButton.type = "button";
         offlineButton.prepend(icon(job?.state === "success" ? "check" : "download"));
-        offlineButton.disabled = !context.selected || context.loading || job?.pending || job?.state === "success";
+        offlineButton.disabled = (!context.selected && !(job?.state === "pend" && job.route)) || context.loading || context.customEditing || job?.pending || job?.state === "success";
         offlineButton.title = job?.message || "将此链接提交到新的独立任务目录";
         offlineButton.addEventListener("click", () => { void submitOfflineLink(record.movie, link); });
         actions.append(copy, offlineButton);
@@ -905,6 +1014,10 @@
       ui.movieHeader.replaceChildren(heading);
       const hasLinks = matched.some((review) => review.downloadLinks.length);
       const context = offlineContext(movie);
+      const oldPathInput = ui.routeContainer.querySelector(".rk-custom-path");
+      const restorePathFocus = oldPathInput && document.activeElement === oldPathInput;
+      const selectionStart = restorePathFocus ? oldPathInput.selectionStart : null;
+      const selectionEnd = restorePathFocus ? oldPathInput.selectionEnd : null;
       ui.routeContainer.replaceChildren();
       ui.routeContainer.hidden = !hasLinks;
       if (hasLinks) {
@@ -914,6 +1027,11 @@
           record.unsubscribeOffline = () => context.listeners.delete(listener);
         }
         ui.routeContainer.append(renderOfflineRoute(record, context));
+        if (restorePathFocus && context.customEditing) {
+          const input = ui.routeContainer.querySelector(".rk-custom-path");
+          input?.focus();
+          if (input && selectionStart != null && selectionEnd != null) input.setSelectionRange(selectionStart, selectionEnd);
+        }
       }
       const entry = record.node || element("div", "rk-movie");
       record.node = entry;
@@ -951,7 +1069,7 @@
       const scrollTop = ui.results.scrollTop;
       ui.results.replaceChildren(entry);
       ui.results.scrollTop = scrollTop;
-      if (singleMovie && hasLinks && !context.actions && !context.loading && !context.error) void loadOfflineActions(movie);
+      if ((singleMovie || detailId) && hasLinks && !context.actions && !context.loading && !context.error) void loadOfflineActions(movie);
     };
 
     const fetchMovie = async (record, maxPages, signal) => {
@@ -977,11 +1095,14 @@
         }
         let added = 0;
         for (const review of rows) {
-          if (!review || typeof review.content !== "string") throw apiError("短评内容格式异常", true);
-          const key = reviewKey(review);
+          if (!review || typeof review !== "object") continue;
+          const content = review.content == null ? "" : typeof review.content === "string" ? review.content : null;
+          if (content === null) throw apiError("短评内容格式异常", true);
+          const cleanReview = content === review.content ? review : { ...review, content };
+          const key = reviewKey(cleanReview);
           if (seen.has(key)) continue;
           seen.add(key);
-          const normalized = { ...review, downloadLinks: extractLinks(review.content) };
+          const normalized = { ...cleanReview, downloadLinks: extractLinks(cleanReview.content) };
           if (index.has(key)) record.reviews[index.get(key)] = normalized;
           else {
             index.set(key, record.reviews.length);
@@ -1190,7 +1311,7 @@
       if (!movies.length) { ui.status.textContent = "当前没有已加载且可见的影片。"; return; }
       const settings = readSettings();
       ui.pages.value = String(settings.maxPages);
-      GM_setValue(STORE_KEY, settings);
+      saveSettings(settings);
       const session = {
         settings, keywords, force, follow: !singleMovie && !single && !detailId && settings.follow,
         controller: new AbortController(), queue: [], seen: new Set(), processing: false,
@@ -1363,14 +1484,41 @@
         if (activeRun) return;
         ui.view.value = button.dataset.view; ui.view.dispatchEvent(new Event("change"));
       }));
+      ui.keywords.value = typeof settings.keywords === "string" ? settings.keywords : "";
+      let lastCommittedKeywords = ui.keywords.value;
+      const commitFilterChange = (input) => {
+        if (input === ui.keywords) {
+          if (ui.keywords.value === lastCommittedKeywords) return;
+          lastCommittedKeywords = ui.keywords.value;
+        }
+        if ((singleMovie || detailId) && input === ui.keywords && parseKeywords(input.value).length) ui.view.value = "keywords";
+        syncTabs();
+        saveSettings(readSettings());
+        hydrateCache();
+        scheduleEnsure();
+      };
       ui.keywords.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); ui.keywords.dispatchEvent(new Event("change")); }
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          clearTimeout(keywordTimer);
+          if (!activeRun) commitFilterChange(ui.keywords);
+        }
       });
       ui.keywords.addEventListener("input", () => {
         clearTimeout(keywordTimer);
-        keywordTimer = setTimeout(() => { if (!activeRun) ui.keywords.dispatchEvent(new Event("change")); }, 250);
+        keywordTimer = setTimeout(() => { if (!activeRun) commitFilterChange(ui.keywords); }, 250);
       });
-      ui.keywords.value = typeof settings.keywords === "string" ? settings.keywords : "";
+      panel.addEventListener("pointerdown", (event) => {
+        if (document.activeElement !== ui.keywords) return;
+        if (!event.target?.closest?.(".rk-start, .rk-force, .rk-bulk-open, .movie-option")) return;
+        clearTimeout(keywordTimer);
+        if (ui.keywords.value !== lastCommittedKeywords) {
+          lastCommittedKeywords = ui.keywords.value;
+          if ((singleMovie || detailId) && parseKeywords(ui.keywords.value).length) ui.view.value = "keywords";
+          syncTabs();
+          saveSettings(readSettings());
+        }
+      }, true);
       ui.mode.value = settings.mode === "all" ? "all" : "any";
       ui.pages.value = String(Math.min(20, Math.max(1, Math.floor(Number(settings.maxPages) || 3))));
       ui.refreshAge.value = [0, 6, 24, 72, 168].includes(Number(settings.refreshHours)) ? String(Number(settings.refreshHours)) : "24";
@@ -1393,6 +1541,7 @@
       ui.bulkOpen.hidden = Boolean(singleMovie || detailId);
       const savedBulkPath = GM_getValue(BULK_PATH_KEY, BULK_DEFAULT_PATH);
       ui.bulkPath.value = typeof savedBulkPath === "string" ? savedBulkPath : BULK_DEFAULT_PATH;
+      let lastBulkPath = bulkPath(ui.bulkPath.value);
       ui.bulkOpen.addEventListener("click", () => {
         closeMenus();
         bulkOpen = !bulkOpen;
@@ -1404,9 +1553,11 @@
         }
       });
       ui.bulkPath.addEventListener("change", () => {
-        ui.bulkPath.value = bulkPath(ui.bulkPath.value);
-        bulkSelected.clear();
-        try { GM_setValue(BULK_PATH_KEY, ui.bulkPath.value); bulkHistory = readBulkHistory(); }
+        const nextPath = bulkPath(ui.bulkPath.value);
+        ui.bulkPath.value = nextPath;
+        if (nextPath === lastBulkPath) return;
+        lastBulkPath = nextPath;
+        try { GM_setValue(BULK_PATH_KEY, nextPath); bulkHistory = readBulkHistory(); }
         catch { ui.bulkNote.textContent = "保存目录或读取记录失败。"; }
         renderBulk();
       });
@@ -1425,11 +1576,7 @@
       ui.bulkExport.addEventListener("click", exportBulkHistory);
       updateExportControls();
       [ui.keywords, ui.mode, ui.view, ui.pages, ui.refreshAge, ui.follow].forEach((input) => input.addEventListener("change", () => {
-        if (singleMovie && input === ui.keywords && parseKeywords(input.value).length) ui.view.value = "keywords";
-        syncTabs();
-        GM_setValue(STORE_KEY, readSettings());
-        hydrateCache();
-        scheduleEnsure();
+        commitFilterChange(input);
       }));
       panel.querySelector(".rk-close").addEventListener("click", closePanel);
       panel.addEventListener("cancel", (event) => { event.preventDefault(); if (!settingsMenu.hidden || !exportMenu.hidden) closeMenus(); else closePanel(); });
@@ -1609,12 +1756,18 @@
         .rk-panel .detail-description { margin: 5px 0 0; color: var(--muted); font-size: 11px; line-height: 1.7; }
         .rk-panel .open-detail { gap: 4px; padding: 0; min-height: 24px; font-size: 10px; color: #617798; }
         .rk-panel .open-detail .icon { width: 13px; height: 13px; }
-        .rk-panel .archive-bar { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 10px; margin: 0 18px 3px; padding: 6px 9px; border: 1px solid #e8edf3; border-radius: 7px; background: #f8fafc; }
+        .rk-panel .archive-bar { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 0 18px 3px; padding: 6px 9px; border: 1px solid #e8edf3; border-radius: 7px; background: #f8fafc; }
         .rk-panel .archive-destination { display: flex; flex: 1; align-items: center; gap: 7px; min-width: 0; color: #66768d; font-size: 11px; }
         .rk-panel .archive-destination > span { white-space: nowrap; }
         .rk-panel .archive-destination > .icon { width: 15px; height: 15px; color: #788ba9; }
         .rk-panel .archive-destination select { width: min(200px, 100%); min-width: 0; height: 24px; padding: 0 18px 0 3px; border: 0; border-radius: 3px; background: transparent; color: #425a7b; font-size: 12px; }
         .rk-panel .archive-hint { color: #65748b; font-size: 10px; white-space: nowrap; }
+        .rk-panel .rk-custom-toggle { min-height: 27px; padding: 0 8px; color: #315db8; }
+        .rk-panel .rk-custom-editor { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .rk-panel .rk-custom-path { flex: 1 1 200px; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid #cdd9ea; border-radius: 5px; color: #34445f; background: #fff; font-size: 12px; }
+        .rk-panel .rk-custom-hint, .rk-panel .rk-custom-error { flex: 1 0 100%; font-size: 10px; }
+        .rk-panel .rk-custom-hint { color: #65748b; }
+        .rk-panel .rk-custom-error:empty { display: none; }
         .rk-panel .comment-scroll { min-height: 0; flex: 1; padding: 0 18px 10px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #c6d0df transparent; }
         .rk-panel .comment-card { padding: 15px 0; border-bottom: 1px solid #ecf0f5; }
         .rk-panel .comment-card:last-child { border-bottom: 0; }
@@ -1716,6 +1869,7 @@
         .rk-panel .archive-bar, .rk-panel.rk-single .archive-bar { margin: 0 16px 2px; padding: 7px 9px; }
         .rk-panel .archive-destination { gap: 5px; font-size: 9px; }
         .rk-panel .archive-destination select { font-size: 10px; }
+        .rk-panel .archive-hint { display: none; }
         .rk-panel .comment-scroll, .rk-panel.rk-single .comment-scroll { padding: 0 16px 10px; }
         .rk-panel .comment-text, .rk-panel.rk-single .comment-text { font-size: 13px; }
         .rk-panel .comment-date { font-size: 9px; }

@@ -9,6 +9,16 @@ window.JavPackSubtitle = class JavPackSubtitle {
 
   static previewCache = new Map();
 
+  static REQUEST_TIMEOUT = 15000;
+
+  static SEARCH_CONCURRENCY = 4;
+
+  static activeSearchController = null;
+
+  static searchToken = 0;
+
+  static previewToken = 0;
+
   static SUBTITLECAT_ORIGIN = "https://www.subtitlecat.com";
 
   static SUBTITLECAT_CHINESE_LANGUAGES = new Map([
@@ -52,6 +62,29 @@ window.JavPackSubtitle = class JavPackSubtitle {
     return `${this.buildSubtitleBaseName(details)}.${ext}`;
   }
 
+  static async runLimited(items, limit, worker, signal) {
+    const list = Array.isArray(items) ? items : [];
+    const results = new Array(list.length);
+    const workers = Math.max(1, Math.min(limit || 1, list.length || 1));
+    let cursor = 0;
+    const runWorker = async () => {
+      while (cursor < list.length) {
+        if (signal?.aborted) return;
+        const idx = cursor++;
+        results[idx] = await worker(list[idx], idx);
+      }
+    };
+    await Promise.all(Array.from({ length: workers }, runWorker));
+    return results;
+  }
+
+  static abortActiveSearch() {
+    if (this.activeSearchController) {
+      try { this.activeSearchController.abort(); } catch (_) {}
+      this.activeSearchController = null;
+    }
+  }
+
   static clearPreviewCache() {
     this.previewCache.clear();
   }
@@ -87,6 +120,7 @@ window.JavPackSubtitle = class JavPackSubtitle {
     btn.className = "button is-small is-info x-subtitle-search";
     btn.textContent = "字幕搜索";
     const refreshSubtitleFileTip = () => {
+      if (!btn.isConnected) return;
       const groups = new Map();
       (getSubtitleEntries?.() || []).forEach(({ directory, files = [] }) => {
         const path = String(directory || "").trim();
@@ -97,13 +131,15 @@ window.JavPackSubtitle = class JavPackSubtitle {
           .forEach((name) => groups.get(path).add(name));
       });
 
-      btn.title = groups.size
+      const nextTitle = groups.size
         ? ["已有字幕文件：", ...[...groups].flatMap(([path, files]) => [
           `目录：${path}`,
           ...[...files].map((name) => `  - ${name}`),
         ])].join("\n")
         : "暂无已匹配的字幕文件";
-      btn.textContent = groups.size ? "已有字幕" : "字幕搜索";
+      const nextText = groups.size ? "已有字幕" : "字幕搜索";
+      if (btn.title !== nextTitle) btn.title = nextTitle;
+      if (btn.textContent !== nextText) btn.textContent = nextText;
       btn.classList.toggle("is-success", Boolean(groups.size));
       btn.classList.toggle("is-info", !groups.size);
     };
@@ -117,13 +153,27 @@ window.JavPackSubtitle = class JavPackSubtitle {
     buttons.appendChild(btn);
     refreshSubtitleFileTip();
 
+    const observeMatchRoot = (matchRoot) => {
+      new MutationObserver(refreshSubtitleFileTip).observe(matchRoot, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-has-subtitle", "data-subtitle-files"],
+      });
+    };
     const matchRoot = document.querySelector(".x-match-cont");
-    if (matchRoot) new MutationObserver(refreshSubtitleFileTip).observe(matchRoot, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["data-has-subtitle", "data-subtitle-files"],
-    });
+    if (matchRoot) {
+      observeMatchRoot(matchRoot);
+    } else if (panel) {
+      const panelObserver = new MutationObserver(() => {
+        const lateRoot = document.querySelector(".x-match-cont");
+        if (!lateRoot) return;
+        panelObserver.disconnect();
+        refreshSubtitleFileTip();
+        observeMatchRoot(lateRoot);
+      });
+      panelObserver.observe(panel, { childList: true, subtree: true });
+    }
   }
 
   static modalTemplate(defaultKw) {
@@ -153,6 +203,9 @@ window.JavPackSubtitle = class JavPackSubtitle {
   static openSearchModal({ details = {}, getTargetCid } = {}) {
     const defaultKw = this.buildDefaultKeyword(details);
     this.currentDetails = details;
+    this.abortActiveSearch();
+    this.searchToken += 1;
+    this.previewToken += 1;
     document.getElementById(this.MODAL_ID)?.remove();
 
     const overlay = document.createElement("div");
@@ -167,6 +220,9 @@ window.JavPackSubtitle = class JavPackSubtitle {
     const input = overlay.querySelector("#sub-search-input");
 
     const closeModal = () => {
+      this.abortActiveSearch();
+      this.searchToken += 1;
+      this.previewToken += 1;
       this.clearPreviewCache();
       previewBox.value = "";
       overlay.remove();
@@ -179,15 +235,33 @@ window.JavPackSubtitle = class JavPackSubtitle {
 
     const performSearch = async (kw) => {
       if (!kw) return;
+      this.abortActiveSearch();
+      const token = ++this.searchToken;
+      this.previewToken += 1;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      this.activeSearchController = controller;
       contentWrap.innerHTML = '<div class="pdb-sub-msg">正在搜索字幕来源，请稍候...</div>';
       previewBox.value = "";
       statusNode.textContent = "暂无预览";
 
       const results = await Promise.allSettled([
-        this.searchXunlei(kw),
-        this.searchSubtitleCat(kw),
+        this.searchXunlei(kw, controller?.signal),
+        this.searchSubtitleCat(kw, controller?.signal),
       ]);
-      const dataList = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+      if (this.activeSearchController === controller) this.activeSearchController = null;
+      if (token !== this.searchToken || !overlay.isConnected) return;
+
+      const fulfilled = results.filter((result) => result.status === "fulfilled");
+      if (!fulfilled.length) {
+        const errors = results
+          .map((result) => result.reason?.message)
+          .filter(Boolean)
+          .join("；");
+        contentWrap.innerHTML = `<div class="pdb-sub-msg">字幕来源请求失败${errors ? `：${this.escapeHtml(errors)}` : ""}，请稍后重试</div>`;
+        return;
+      }
+
+      const dataList = fulfilled.flatMap((result) => result.value || []);
       const chineseResults = this.sortResults(dataList, kw, details);
       if (!chineseResults.length) {
         contentWrap.innerHTML = '<div class="pdb-sub-msg">未找到简中或繁中字幕，请尝试使用完整番号搜索</div>';
@@ -203,26 +277,43 @@ window.JavPackSubtitle = class JavPackSubtitle {
     performSearch(defaultKw);
   }
 
-  static requestText(url) {
+  static requestText(url, signal) {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
+      if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+      let xhr;
+      let settled = false;
+      const finalize = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.("abort", handleAbort);
+        fn(arg);
+      };
+      const handleAbort = () => {
+        try { xhr?.abort?.(); } catch (_) {}
+        finalize(reject, new DOMException("Aborted", "AbortError"));
+      };
+      signal?.addEventListener?.("abort", handleAbort, { once: true });
+      xhr = GM_xmlhttpRequest({
         method: "GET",
         url,
+        timeout: this.REQUEST_TIMEOUT,
         onload: (res) => {
-          if (res.status >= 200 && res.status < 300) resolve(res.responseText || "");
-          else reject(new Error(`HTTP ${res.status}`));
+          if (res.status >= 200 && res.status < 300) finalize(resolve, res.responseText || "");
+          else finalize(reject, new Error(`HTTP ${res.status}`));
         },
-        onerror: () => reject(new Error("网络请求失败")),
+        ontimeout: () => finalize(reject, new Error("请求超时")),
+        onabort: () => finalize(reject, new DOMException("Aborted", "AbortError")),
+        onerror: () => finalize(reject, new Error("网络请求失败")),
       });
     });
   }
 
-  static async searchXunlei(kw) {
-    const text = await this.requestText(`https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=${encodeURIComponent(kw)}`);
+  static async searchXunlei(kw, signal) {
+    const text = await this.requestText(`https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=${encodeURIComponent(kw)}`, signal);
     const root = JSON.parse(text);
     if (root.code !== 0 || !Array.isArray(root.data)) return [];
     const results = root.data.slice(0, 20).map((item) => this.normalizeXunleiResult(item));
-    const labeledResults = await Promise.all(results.map((item) => this.labelXunleiChineseSubtitle(item)));
+    const labeledResults = await this.runLimited(results, this.SEARCH_CONCURRENCY, (item) => this.labelXunleiChineseSubtitle(item, signal), signal);
     return labeledResults.filter(Boolean);
   }
 
@@ -238,11 +329,12 @@ window.JavPackSubtitle = class JavPackSubtitle {
     };
   }
 
-  static async labelXunleiChineseSubtitle(item) {
+  static async labelXunleiChineseSubtitle(item, signal) {
+    if (signal?.aborted) return null;
     if (this.isWantedChineseSubtitle(item)) return item;
     if (!item.url) return null;
     try {
-      const language = this.detectChineseSubtitleLanguage(this.decodeSubtitle(await this.fetchBinaryCached(item.url)));
+      const language = this.detectChineseSubtitleLanguage(this.decodeSubtitle(await this.fetchBinaryCached(item.url, signal)));
       return language ? { ...item, languages: [language] } : null;
     } catch (_) {
       return null;
@@ -258,18 +350,19 @@ window.JavPackSubtitle = class JavPackSubtitle {
     return traditionalCount > simplifiedCount ? "繁中" : "简中";
   }
 
-  static async searchSubtitleCat(kw) {
+  static async searchSubtitleCat(kw, signal) {
     const searchUrl = `${this.SUBTITLECAT_ORIGIN}/index.php?search=${encodeURIComponent(kw)}`;
-    const searchHtml = await this.requestText(searchUrl);
+    const searchHtml = await this.requestText(searchUrl, signal);
     const entries = this.parseSubtitleCatSearch(searchHtml).slice(0, 20);
-    const languageGroups = await Promise.all(entries.map(async (entry) => {
+    const languageGroups = await this.runLimited(entries, this.SEARCH_CONCURRENCY, async (entry) => {
+      if (signal?.aborted) return [];
       try {
-        return this.parseSubtitleCatLanguages(await this.requestText(entry.detailUrl), entry);
+        return this.parseSubtitleCatLanguages(await this.requestText(entry.detailUrl, signal), entry);
       } catch (_) {
         return [];
       }
-    }));
-    return languageGroups.flat();
+    }, signal);
+    return languageGroups.filter(Boolean).flat();
   }
 
   static parseSubtitleCatSearch(html) {
@@ -360,12 +453,30 @@ window.JavPackSubtitle = class JavPackSubtitle {
     });
   }
 
+  static formatHighlightedName(name, highlightRegex) {
+    const raw = String(name || "");
+    if (!highlightRegex) return this.escapeHtml(raw);
+    const flags = highlightRegex.flags.includes("g") ? highlightRegex.flags : `${highlightRegex.flags}g`;
+    const regex = new RegExp(highlightRegex.source, flags);
+    let result = "";
+    let lastIndex = 0;
+    for (const match of raw.matchAll(regex)) {
+      if (!match[0]) continue;
+      const index = match.index ?? 0;
+      if (index > lastIndex) result += this.escapeHtml(raw.slice(lastIndex, index));
+      result += `<span style="color:#e74c3c; font-weight:bold;">${this.escapeHtml(match[0])}</span>`;
+      lastIndex = index + match[0].length;
+    }
+    if (lastIndex < raw.length) result += this.escapeHtml(raw.slice(lastIndex));
+    return result;
+  }
+
   static renderRow(item, index, highlightRegex) {
     const lang = item.languages?.[0] || "未知";
     const name = item.name || item.extra_name || "未知字幕";
     const provider = item.provider || "迅雷";
     const providerClass = provider === "SubtitleCat" ? "pdb-sub-provider--subtitlecat" : "pdb-sub-provider--xunlei";
-    const displayName = highlightRegex ? this.escapeHtml(name).replace(highlightRegex, '<span style="color:#e74c3c; font-weight:bold;">$1</span>') : this.escapeHtml(name);
+    const displayName = this.formatHighlightedName(name, highlightRegex);
     return `
       <tr class="pdb-sub-tr">
         <td class="pdb-sub-td-provider"><span class="pdb-sub-provider ${providerClass}">${this.escapeHtml(provider)}</span></td>
@@ -382,12 +493,17 @@ window.JavPackSubtitle = class JavPackSubtitle {
   }
 
   static async handleAction({ btn, item, previewBox, statusNode, overlay, details, getTargetCid }) {
+    if (btn.disabled) return;
     const action = btn.dataset.action;
-    const oldText = btn.textContent;
-    const url = item.url;
+    const defaultLabels = { preview: "预览", download: "下载", upload: "115直传" };
+    const oldText = btn.dataset.label || defaultLabels[action] || btn.textContent;
+    btn.dataset.label = oldText;
+    const url = item?.url;
     if (!url) return alert("无效的字幕下载直链");
 
     const filename = this.buildSubtitleFilename(details, item);
+    const previewSeq = action === "preview" ? ++this.previewToken : 0;
+    btn.disabled = true;
     btn.textContent = "获取中...";
     btn.style.opacity = "0.6";
 
@@ -397,6 +513,7 @@ window.JavPackSubtitle = class JavPackSubtitle {
       if (text.includes("<?xml") && text.includes("<Code>NoSuchKey</Code>")) throw new Error("该字幕在迅雷云端已失效丢失 (NoSuchKey)");
 
       if (action === "preview") {
+        if (previewSeq !== this.previewToken || !overlay?.isConnected) return;
         previewBox.value = text;
         statusNode.textContent = filename;
         this.setActivePreviewRow(overlay, btn);
@@ -409,20 +526,28 @@ window.JavPackSubtitle = class JavPackSubtitle {
         btn.textContent = "直传中...";
         await this.uploadSubtitle({ req115, cid, filename, buffer });
         this.getGrant()?.notify?.({ icon: "success", msg: "字幕已上传到 115" });
-        document.getElementById(this.BTN_ID)?.classList.add("is-success");
-        document.getElementById(this.BTN_ID).textContent = "已有字幕";
+        const detailBtn = document.getElementById(this.BTN_ID);
+        if (detailBtn) {
+          detailBtn.classList.remove("is-info");
+          detailBtn.classList.add("is-success");
+          detailBtn.textContent = "已有字幕";
+        }
         // Notify JavDB.match115 immediately.  In QuickView this event is
         // forwarded to the source card, so the subtitle SVG does not depend on
         // iframe unload timing or a delayed 115 search.
         window.dispatchEvent(new CustomEvent("JavDB_SubtitleUploaded", {
           detail: { code: details.code || "", cid: String(cid), subtitle: { n: filename, s: buffer.byteLength } },
         }));
-        overlay.remove();
+        this.abortActiveSearch();
+        this.searchToken += 1;
+        this.previewToken += 1;
+        overlay?.remove();
         this.clearPreviewCache();
       }
     } catch (err) {
-      alert(`执行中止: ${err.message}`);
+      if (err?.name !== "AbortError") alert(`执行中止: ${err.message}`);
     } finally {
+      btn.disabled = false;
       btn.textContent = oldText;
       btn.style.opacity = "1";
     }
@@ -445,36 +570,55 @@ window.JavPackSubtitle = class JavPackSubtitle {
     return text;
   }
 
-  static fetchBinaryCached(url) {
+  static fetchBinaryCached(url, signal) {
     if (this.previewCache.has(url)) return Promise.resolve(this.previewCache.get(url));
-    return this.fetchBinary(url).then((buffer) => {
-      this.previewCache.set(url, buffer);
+    return this.fetchBinary(url, signal).then((buffer) => {
+      const modalOpen = typeof document === "undefined" || !document.getElementById || Boolean(document.getElementById(this.MODAL_ID));
+      if (!signal?.aborted && modalOpen) this.previewCache.set(url, buffer);
       return buffer;
     });
   }
 
-  static fetchBinary(url) {
+  static fetchBinary(url, signal) {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
+      if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+      let xhr;
+      let settled = false;
+      const finalize = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.("abort", handleAbort);
+        fn(arg);
+      };
+      const handleAbort = () => {
+        try { xhr?.abort?.(); } catch (_) {}
+        finalize(reject, new DOMException("Aborted", "AbortError"));
+      };
+      signal?.addEventListener?.("abort", handleAbort, { once: true });
+      xhr = GM_xmlhttpRequest({
         method: "GET",
         url,
         responseType: "arraybuffer",
+        timeout: this.REQUEST_TIMEOUT,
         onload: (res) => {
-          if (res.status === 200 && res.response) resolve(res.response);
-          else reject(new Error(`字幕流获取失败，HTTP_CODE: ${res.status}`));
+          if (res.status === 200 && res.response) finalize(resolve, res.response);
+          else finalize(reject, new Error(`字幕流获取失败，HTTP_CODE: ${res.status}`));
         },
-        onerror: () => reject(new Error("跨域网络请求被阻断")),
+        ontimeout: () => finalize(reject, new Error("字幕下载超时")),
+        onabort: () => finalize(reject, new DOMException("Aborted", "AbortError")),
+        onerror: () => finalize(reject, new Error("跨域网络请求被阻断")),
       });
     });
   }
 
   static downloadBuffer(buffer, filename) {
     const blob = new Blob([buffer], { type: "application/octet-stream" });
+    const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
+    link.href = objectUrl;
     link.download = filename;
     link.click();
-    URL.revokeObjectURL(link.href);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   }
 
   static uploadSubtitle(args) {
@@ -485,17 +629,23 @@ window.JavPackSubtitle = class JavPackSubtitle {
     const blob = new Blob([buffer], { type: "application/octet-stream" });
     const file = new File([blob], filename, { type: "application/octet-stream" });
     const initRes = await req115.sampleInitUpload({ filename, filesize: file.size, cid });
-    if (!initRes || (!initRes.host && initRes.status !== 2 && initRes.statuscode !== 0)) {
-      throw new Error(initRes?.error_msg || "获取115上传安全凭证被拦截");
+    if (!initRes || initRes.state === false || initRes.state === 0 || !initRes.host) {
+      throw new Error(initRes?.error_msg || initRes?.error || initRes?.message || "获取115上传安全凭证被拦截");
     }
-    if (!initRes.host) return initRes;
 
     let uploadRes = null;
+    let lastErr = null;
     for (let retry = 0; retry < 3; retry++) {
-      uploadRes = await req115.upload({ ...initRes, filename, file });
-      if (uploadRes && uploadRes.state !== false) return uploadRes;
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      try {
+        uploadRes = await req115.upload({ ...initRes, filename, file });
+        lastErr = null;
+        if (uploadRes && (uploadRes.state === true || uploadRes.state === 1)) return uploadRes;
+      } catch (err) {
+        lastErr = err;
+        uploadRes = null;
+      }
+      if (retry < 2) await new Promise((resolve) => setTimeout(resolve, 1500));
     }
-    throw new Error(uploadRes?.error_msg || uploadRes?.error || "115 服务器拒绝接收回调");
+    throw new Error(lastErr?.message || uploadRes?.error_msg || uploadRes?.error || uploadRes?.message || "115 服务器拒绝接收回调");
   }
 };
