@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.match115
 // @namespace       JavDB.match115@blc
-// @version         0.0.51
+// @version         0.0.52
 // @author          blc
 // @description     115 网盘匹配
 // @match           https://javdb.com/*
@@ -864,12 +864,15 @@ const getPageDetails = (dom = document) => {
     req115: Req115,
     grant: { notify: (options) => notifyMatchAction(block.cont, options) },
     details: codeDetails,
-    removeFromCache: (item, action) => {
+    removeFromCache: (item, action, deletedCids) => {
       const cache = MatchCache.get(code) || [];
       const memberFids = new Set((item.members || []).map((member) => String(member.fid)).filter(Boolean));
+      const removedCids = new Set((Array.isArray(deletedCids) && deletedCids.length ? deletedCids : [item.cid])
+        .map((id) => String(id))
+        .filter(Boolean));
       const next = cache.filter((file) => {
         if (action === "delv") return !memberFids.has(String(file.fid)) && String(file.fid) !== String(item.fid);
-        if (action === "delf") return String(file.cid) !== String(item.cid);
+        if (action === "delf") return !removedCids.has(String(file.cid));
         return true;
       });
       // Preserve an explicit empty result.  Deleting it would make the parent

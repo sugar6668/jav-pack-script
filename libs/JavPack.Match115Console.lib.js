@@ -12,6 +12,36 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
   static metadataCacheTtl = 5 * 60 * 1000;
   static crackReg = /破解|解密版|restored|破[\u4E00-\u9FC6]版/i;
   static leakReg = /uncensored[\s._-]*leaked|\buncen\b|無碼流出|流出/i;
+  static offlineTaskDirReg = /\.离线-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+  static promoClipReg = /(?:^|[^a-z])(?:sample|trailer|preview|advert|promo|promotion|website)(?:$|[^a-z])|广告|廣告|推广|推廣|宣传|宣傳|预告|預告|试看|試看|最新[地位]址|下载地址|下载说明|下载必看|网址|免[责責]|社[区區]最新情[报報]|直播|福利[群包]?|收藏不迷路|read[ ._-]*me/i;
+  static DELETE_CONFIRM_HOST_ID = "x-match-delete-confirm-host";
+
+  static formatBytes(bytes) {
+    const value = Number(bytes);
+    if (!Number.isFinite(value) || value < 0) return "";
+    if (value < 1024) return `${Math.round(value)} B`;
+    const units = ["KB", "MB", "GB", "TB"];
+    let scaled = value / 1024;
+    let unitIdx = 0;
+    while (scaled >= 1024 && unitIdx < units.length - 1) {
+      scaled /= 1024;
+      unitIdx += 1;
+    }
+    return `${scaled >= 100 ? scaled.toFixed(1) : scaled.toFixed(2)} ${units[unitIdx]}`;
+  }
+
+  static isProtectedContainerDir(req115, rootName = "", parentName = "", code = "") {
+    return /^(?:根目录|网盘|115|演员|番号|云下载|115闪推)$/i.test(rootName)
+      || /合集|合辑|混放|作品集|收藏|(?:^|\W)(?:collection|downloads?|actors?|movies)(?:$|\W)/i.test(rootName)
+      || (/^(?:演员|番号)$/i.test(parentName) && (!code || !req115.archiveMatchesCode?.(rootName, code)));
+  }
+
+  static isPromoVideoName(req115, name = "") {
+    if (typeof req115?.archiveIsPromo === "function") return req115.archiveIsPromo(name);
+    const normalized = String(name || "").normalize("NFKC").trim();
+    const compact = normalized.replace(/\.[^.]+$/, "").replace(/[\s._-]+/g, "");
+    return this.promoClipReg.test(normalized) || this.promoClipReg.test(compact);
+  }
 
   static escapeHtml(value = "") {
     return String(value)
@@ -556,53 +586,426 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
     return req115.queueMutation(args.action === "delf" ? "删除文件夹" : "删除文件", () => this.deleteMatchedNow({ req115, ...args }), queueOptions);
   }
 
-  static async deleteMatchedNow({ req115, item, action, details = {} }) {
+  static async inspectFolderDelete({ req115, item, details = {} }) {
+    const file = this.normalizeFile(item);
+    const videos = this.getBundleMembers(item);
+    const cid = String(file.cid || "").trim();
+    if (!cid || cid === "0") throw new Error("安全保护：不能删除根目录或无效目录");
+    if (typeof req115.archiveReadSource !== "function" || typeof req115.archiveDirectory !== "function") {
+      throw new Error("请更新 Req115 归档依赖后刷新页面再删除文件夹");
+    }
+    const { scope, tree } = await req115.archiveReadSource(cid);
+    if (!scope?.ids || scope.ids.length < 2) {
+      throw new Error("安全保护：无法确认该目录的父目录，已停止删除文件夹");
+    }
+    const parentCid = String(scope.ids.at(-2) || "");
+    if (!parentCid) throw new Error("安全保护：无法确认父目录 ID，已停止删除文件夹");
+    const rootName = req115.archiveName(tree.root.path.at(-1));
+    const parentName = req115.archiveName(tree.root.path.at(-2));
+    const code = details?.code || "";
+    if (this.isProtectedContainerDir(req115, rootName, parentName, code)) {
+      throw new Error(`安全保护：目录“${rootName}”属于系统或共享容器目录，禁止整目录删除，请改用“删除文件”`);
+    }
+
+    let targetCid = cid;
+    let targetParentCid = parentCid;
+    let targetName = rootName;
+    let targetParentName = parentName;
+    let targetPath = this.formatPathParts(tree.root.path || []) || rootName;
+    let promotedOfflineWrapper = false;
+
+    // If the matched video lives inside a single release subfolder under an
+    // unfinished `<CODE>.离线-<uuid>` task folder, include that wrapper folder
+    // when it contains nothing else so deleting doesn't leave an empty shell.
+    if (scope.ids.length >= 3 && this.offlineTaskDirReg.test(parentName)) {
+      const grandParentCid = String(scope.ids.at(-3) || "");
+      const grandParentName = req115.archiveName(tree.root.path.at(-3));
+      if (grandParentCid && !this.isProtectedContainerDir(req115, parentName, grandParentName, code)) {
+        try {
+          const parentDir = await req115.archiveDirectory(parentCid, scope.ids.slice(0, -1));
+          if (Array.isArray(parentDir?.data) && parentDir.data.length === 1) {
+            const sole = parentDir.data[0];
+            const soleFid = typeof req115.archiveId === "function" ? req115.archiveId(sole.fid) : String(sole.fid ?? "");
+            const soleCid = typeof req115.archiveId === "function"
+              ? req115.archiveId(sole.cid ?? sole.file_id)
+              : String(sole.cid ?? sole.file_id ?? "");
+            if ((!soleFid || soleFid === "0") && soleCid === cid) {
+              targetCid = parentCid;
+              targetParentCid = grandParentCid;
+              targetName = parentName;
+              targetParentName = grandParentName;
+              targetPath = this.formatPathParts(parentDir.path || tree.root.path.slice(0, -1)) || parentName;
+              promotedOfflineWrapper = true;
+            }
+          }
+        } catch (_) {
+          // Fall back to deleting only the verified child folder when the
+          // wrapper directory cannot be inspected cleanly.
+        }
+      }
+    }
+
+    const selectedFids = new Set(videos.map((video) => String(video.fid)));
+    const rawSizes = tree.files
+      .filter((entry) => selectedFids.has(String(entry.fid)))
+      .map((entry) => Number(entry.s ?? entry.size))
+      .filter((size) => Number.isFinite(size) && size > 0);
+    const fallbackSizes = videos
+      .map((video) => Number(video.bytes ?? video.s ?? video.size))
+      .filter((size) => Number.isFinite(size) && size > 0);
+    const mainSizes = rawSizes.length ? rawSizes : fallbackSizes;
+    const promoLimit = Number(req115.TASK_VIDEO_MAX_BYTES) || 150 * 1024 ** 2;
+
+    const getRelPrefix = (folderCid) => {
+      const folder = tree.folders.get(String(folderCid));
+      if (!folder?.ids || !Array.isArray(folder.path)) return "";
+      const targetIdx = folder.ids.indexOf(targetCid);
+      if (targetIdx < 0) return "";
+      return folder.path
+        .slice(targetIdx + 1)
+        .map((part) => req115.archiveName(part))
+        .filter(Boolean)
+        .join("/");
+    };
+
+    const selectedFiles = [];
+    const foreignFiles = [];
+    const promoVideos = [];
+    const otherFiles = [];
+    let totalSize = 0;
+
+    for (const entry of tree.files) {
+      const fid = String(entry.fid || "");
+      const name = req115.archiveName(entry);
+      const rawSize = entry.s ?? entry.size;
+      const size = /^\d+$/.test(String(rawSize)) ? Number(rawSize) : NaN;
+      if (Number.isFinite(size) && size > 0) totalSize += size;
+      const prefix = getRelPrefix(entry.cid);
+      const displayPath = prefix ? `${prefix}/${name}` : name;
+      const isVideo = Boolean(req115.archiveVideo?.(entry));
+      const baseRecord = { fid, cid: String(entry.cid || cid), name, displayPath, size, isVideo };
+
+      if (selectedFids.has(fid)) {
+        selectedFiles.push({ ...baseRecord, category: "selected", tag: "当前影片" });
+        continue;
+      }
+
+      const isPromoName = this.isPromoVideoName(req115, name);
+      const hasForeignCode = Boolean(code && req115.archiveHasForeignCode?.(name, code, { ignoreAdTokens: isPromoName }));
+      const matchesCode = Boolean(code && req115.archiveMatchesCode?.(name, code));
+      const isSmallerThanMain = !mainSizes.length || (Number.isFinite(size) && size < Math.min(...mainSizes));
+      const isPromoVideo = isVideo && isPromoName && !matchesCode && !hasForeignCode
+        && Number.isFinite(size) && size > 0 && size <= promoLimit && isSmallerThanMain;
+      const isOtherVideo = isVideo && !matchesCode && !isPromoVideo;
+
+      if (hasForeignCode || isOtherVideo) {
+        foreignFiles.push({ ...baseRecord, category: "foreign", tag: isVideo ? "其他影片" : "其他番号" });
+      } else if (isPromoVideo) {
+        promoVideos.push({ ...baseRecord, category: "promo", tag: "疑似广告" });
+      } else {
+        otherFiles.push({ ...baseRecord, category: "other", tag: "附带文件" });
+      }
+    }
+
+    const subfolders = [];
+    const foreignSubfolders = [];
+    for (const [folderId, folder] of tree.folders) {
+      if (folderId === targetCid) continue;
+      const folderName = req115.archiveName(folder.path.at(-1));
+      const relPath = getRelPrefix(folderId) || folderName;
+      const record = { cid: String(folderId), name: folderName, displayPath: relPath };
+      subfolders.push(record);
+      if (folderId !== cid && code && req115.archiveHasForeignCode?.(folderName, code)) {
+        foreignSubfolders.push(record);
+      }
+    }
+
+    const isMarkedShared = Boolean(
+      req115.archiveSharedSource?.(cid)
+      || (targetCid !== cid && req115.archiveSharedSource?.(targetCid)),
+    );
+    const hasForeign = foreignFiles.length > 0 || foreignSubfolders.length > 0;
+    const riskLevel = (hasForeign || isMarkedShared) ? "warn" : (promoVideos.length > 0 ? "caution" : "normal");
+    const deletedCids = [...new Set([targetCid, cid, ...tree.folders.keys()].map(String).filter(Boolean))];
+
+    return {
+      cid,
+      parentCid,
+      rootName,
+      parentName,
+      code,
+      targetCid,
+      targetParentCid,
+      targetName,
+      targetParentName,
+      targetPath,
+      promotedOfflineWrapper,
+      deletedCids,
+      selectedFiles,
+      foreignFiles,
+      promoVideos,
+      otherFiles,
+      subfolders,
+      foreignSubfolders,
+      totalFiles: tree.files.length,
+      totalSize,
+      isMarkedShared,
+      hasForeign,
+      riskLevel,
+    };
+  }
+
+  static formatFolderDeleteConfirmText(inspection) {
+    const lines = [];
+    if (inspection.riskLevel === "warn") {
+      lines.push("【注意：目录内检测到其他影片/不同番号文件或共享标记】");
+    } else if (inspection.riskLevel === "caution") {
+      lines.push(`【提示：目录内含 ${inspection.promoVideos.length} 个疑似广告/宣传小视频】`);
+    }
+    lines.push(`目标文件夹：${inspection.targetPath}`);
+    if (inspection.promotedOfflineWrapper) {
+      lines.push("（外层离线任务目录仅包含该子目录，将一并移入回收站）");
+    }
+    const sizeText = inspection.totalSize > 0 ? `，总大小 ${this.formatBytes(inspection.totalSize)}` : "";
+    lines.push(`包含 ${inspection.totalFiles} 个文件${inspection.subfolders.length ? `、${inspection.subfolders.length} 个子目录` : ""}${sizeText}`);
+
+    const listed = [
+      ...inspection.foreignFiles,
+      ...inspection.promoVideos,
+      ...inspection.selectedFiles,
+      ...inspection.otherFiles,
+    ];
+    if (listed.length) {
+      lines.push("");
+      listed.slice(0, 15).forEach((entry) => {
+        const bytes = this.formatBytes(entry.size);
+        lines.push(`- [${entry.tag}] ${entry.displayPath}${bytes ? ` (${bytes})` : ""}`);
+      });
+      if (listed.length > 15) lines.push(`… 另有 ${listed.length - 15} 个文件`);
+    }
+    lines.push("", "确认将整个文件夹移入 115 回收站吗？");
+    return lines.join("\n");
+  }
+
+  static confirmFolderDelete(inspection) {
+    if (typeof document === "undefined" || !document.body || typeof document.createElement !== "function") {
+      if (typeof window !== "undefined" && typeof window.confirm === "function") {
+        return Promise.resolve(Boolean(window.confirm(this.formatFolderDeleteConfirmText(inspection))));
+      }
+      return Promise.resolve(false);
+    }
+
+    document.getElementById(this.DELETE_CONFIRM_HOST_ID)?.remove();
+
+    const host = document.createElement("div");
+    host.id = this.DELETE_CONFIRM_HOST_ID;
+    const useShadow = typeof host.attachShadow === "function";
+    const container = useShadow ? host.attachShadow({ mode: "open" }) : host;
+
+    const title = inspection.riskLevel === "warn"
+      ? "确认删除文件夹（包含其他影片或混放标记）"
+      : inspection.riskLevel === "caution"
+        ? "确认删除文件夹（含附带小视频）"
+        : "确认删除文件夹";
+    const confirmLabel = inspection.riskLevel === "warn" ? "仍然删除整个文件夹" : "确认删除文件夹";
+
+    const warnReasons = [];
+    if (inspection.foreignFiles.length) warnReasons.push(`检测到 ${inspection.foreignFiles.length} 个其他视频或不同番号文件`);
+    if (inspection.foreignSubfolders.length) warnReasons.push(`检测到 ${inspection.foreignSubfolders.length} 个不同番号子目录`);
+    if (inspection.isMarkedShared) warnReasons.push("该目录曾被标记为共享/混放目录");
+
+    const noticeText = inspection.riskLevel === "warn"
+      ? `安全提示：${warnReasons.join("；")}。确认后整个文件夹及内部全部内容将移入 115 回收站，请仔细核对后再决定。`
+      : inspection.riskLevel === "caution"
+        ? `提示：目录内除当前影片外还包含 ${inspection.promoVideos.length} 个疑似广告/宣传小视频，确认后将连同文件夹一并移入 115 回收站。`
+        : "确认后该文件夹及内部全部文件将移入 115 回收站。";
+
+    const summaryParts = [
+      `共 ${inspection.totalFiles} 个文件`,
+      inspection.subfolders.length ? `${inspection.subfolders.length} 个子目录` : "",
+      inspection.totalSize > 0 ? `总大小 ${this.formatBytes(inspection.totalSize)}` : "",
+    ].filter(Boolean).join(" · ");
+
+    const orderedEntries = [
+      ...inspection.foreignSubfolders.map((folder) => ({
+        displayPath: `${folder.displayPath}/`,
+        tag: "其他番号目录",
+        category: "foreign",
+        sizeText: "",
+      })),
+      ...[
+        ...inspection.foreignFiles,
+        ...inspection.promoVideos,
+        ...inspection.selectedFiles,
+        ...inspection.otherFiles,
+      ].map((entry) => ({
+        displayPath: entry.displayPath,
+        tag: entry.tag,
+        category: entry.category,
+        sizeText: this.formatBytes(entry.size),
+      })),
+    ];
+
+    const maxDisplay = 30;
+    const rowsHtml = orderedEntries.slice(0, maxDisplay).map((entry) => `
+      <li class="item item-${this.escapeHtml(entry.category)}">
+        <span class="tag tag-${this.escapeHtml(entry.category)}">${this.escapeHtml(entry.tag)}</span>
+        <span class="name" title="${this.escapeHtml(entry.displayPath)}">${this.escapeHtml(entry.displayPath)}</span>
+        <span class="size">${this.escapeHtml(entry.sizeText)}</span>
+      </li>
+    `).join("");
+    const extraCount = orderedEntries.length - maxDisplay;
+    const moreHtml = extraCount > 0 ? `<li class="item item-more">… 另有 ${extraCount} 项未展开</li>` : "";
+    const emptyHtml = !orderedEntries.length ? `<li class="item item-more">（空目录）</li>` : "";
+    const wrapperNoteHtml = inspection.promotedOfflineWrapper
+      ? `<div class="wrapper-note">外层离线任务目录仅包含该子目录，将一并删除以避免残留空目录。</div>`
+      : "";
+
+    container.innerHTML = `<style>
+      :host { color-scheme: light dark; font: 14px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      * { box-sizing: border-box; }
+      dialog { width: min(560px, calc(100vw - 28px)); max-height: calc(100vh - 28px); margin: auto; padding: 0; border: 1px solid #8884; border-radius: 12px; color: CanvasText; background: Canvas; font: inherit; box-shadow: 0 20px 60px #0006; overflow: hidden; }
+      dialog::backdrop { background: #0008; backdrop-filter: blur(2px); }
+      .panel { display: flex; flex-direction: column; max-height: calc(100vh - 28px); }
+      header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px 12px; border-bottom: 1px solid #8883; }
+      h2 { margin: 0; font-size: 16px; font-weight: 700; line-height: 1.35; }
+      .close-btn { border: 0; background: transparent; color: GrayText; font-size: 22px; line-height: 1; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
+      .close-btn:hover { background: #8882; color: CanvasText; }
+      .body { padding: 14px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+      .path-box { padding: 8px 10px; border-radius: 8px; background: #8881; border: 1px solid #8883; font-size: 12.5px; word-break: break-all; }
+      .path-label { color: GrayText; margin-right: 4px; }
+      .wrapper-note { margin-top: 4px; font-size: 12px; color: #2563eb; }
+      .notice { padding: 10px 12px; border-radius: 8px; font-size: 13px; border: 1px solid transparent; }
+      .notice-warn { background: #dc262618; border-color: #dc26264d; color: #b91c1c; }
+      .notice-caution { background: #d9770618; border-color: #d977064d; color: #92400e; }
+      .notice-normal { background: #8881; border-color: #8883; color: GrayText; }
+      @media (prefers-color-scheme: dark) {
+        .notice-warn { color: #fca5a5; }
+        .notice-caution { color: #fcd34d; }
+        .wrapper-note { color: #93c5fd; }
+      }
+      .summary { font-size: 12.5px; color: GrayText; }
+      .list { list-style: none; margin: 0; padding: 6px; max-height: 230px; overflow-y: auto; border: 1px solid #8883; border-radius: 8px; display: flex; flex-direction: column; gap: 4px; }
+      .item { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px; font-size: 12.5px; }
+      .item-foreign { background: #dc262614; }
+      .item-promo { background: #d9770612; }
+      .item-more { color: GrayText; justify-content: center; }
+      .tag { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; white-space: nowrap; }
+      .tag-foreign { background: #dc2626; color: #fff; }
+      .tag-promo { background: #d97706; color: #fff; }
+      .tag-selected { background: #2563eb; color: #fff; }
+      .tag-other { background: #8883; color: CanvasText; }
+      .name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .size { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: GrayText; white-space: nowrap; }
+      footer { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 20px 16px; border-top: 1px solid #8883; }
+      .btn { min-height: 34px; padding: 6px 14px; border-radius: 7px; border: 1px solid #8886; background: Canvas; color: CanvasText; font: inherit; font-weight: 500; cursor: pointer; }
+      .btn:hover { background: #8882; }
+      .btn:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+      .btn-danger { border-color: #dc2626; background: #dc2626; color: #fff; }
+      .btn-danger:hover { background: #b91c1c; border-color: #b91c1c; }
+    </style>
+    <dialog aria-labelledby="x-match-delete-title">
+      <div class="panel">
+        <header>
+          <h2 id="x-match-delete-title">${this.escapeHtml(title)}</h2>
+          <button type="button" class="close-btn" data-cancel aria-label="关闭">×</button>
+        </header>
+        <div class="body">
+          <div class="path-box">
+            <span class="path-label">目标目录：</span><span>${this.escapeHtml(inspection.targetPath)}</span>
+            ${wrapperNoteHtml}
+          </div>
+          <div class="notice notice-${this.escapeHtml(inspection.riskLevel)}">${this.escapeHtml(noticeText)}</div>
+          <div class="summary">${this.escapeHtml(summaryParts)}</div>
+          <ul class="list">${rowsHtml}${moreHtml}${emptyHtml}</ul>
+        </div>
+        <footer>
+          <button type="button" class="btn" data-cancel>取消</button>
+          <button type="button" class="btn btn-danger" data-confirm>${this.escapeHtml(confirmLabel)}</button>
+        </footer>
+      </div>
+    </dialog>`;
+
+    const dialog = container.querySelector("dialog");
+    if (!dialog || typeof dialog.showModal !== "function") {
+      host.remove();
+      if (typeof window !== "undefined" && typeof window.confirm === "function") {
+        return Promise.resolve(Boolean(window.confirm(this.formatFolderDeleteConfirmText(inspection))));
+      }
+      return Promise.resolve(false);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (confirmed) => {
+        if (settled) return;
+        settled = true;
+        try { if (dialog.open) dialog.close(); } catch (_) {}
+        host.remove();
+        resolve(Boolean(confirmed));
+      };
+
+      container.querySelectorAll("[data-cancel]").forEach((node) => {
+        node.addEventListener("click", () => finish(false));
+      });
+      container.querySelector("[data-confirm]")?.addEventListener("click", () => finish(true));
+      dialog.addEventListener("click", (event) => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+          finish(false);
+        }
+      });
+      dialog.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        finish(false);
+      });
+      dialog.addEventListener("close", () => finish(false), { once: true });
+
+      document.body.append(host);
+      dialog.showModal();
+      container.querySelector("footer [data-cancel]")?.focus?.();
+    });
+  }
+
+  static async deleteMatchedNow({ req115, item, action, details = {}, confirmDelete, force = false, inspection = null }) {
     const file = this.normalizeFile(item);
     const videos = this.getBundleMembers(item);
     let response;
     if (action === "delf") {
-      const cid = String(file.cid || "").trim();
-      if (!cid || cid === "0") throw new Error("安全保护：不能删除根目录或无效目录");
-      if (typeof req115.archiveReadSource !== "function" || typeof req115.archiveDirectory !== "function") {
-        throw new Error("请更新 Req115 归档依赖后刷新页面再删除文件夹");
+      const info = inspection || await this.inspectFolderDelete({ req115, item, details });
+      if (!info?.targetCid || info.targetCid === "0" || !info.targetParentCid
+        || this.isProtectedContainerDir(req115, info.targetName, info.targetParentName, info.code)) {
+        throw new Error(`安全保护：目录“${info?.targetName || ""}”属于系统或共享容器目录，禁止整目录删除，请改用“删除文件”`);
       }
-      const { scope, tree } = await req115.archiveReadSource(cid);
-      if (!scope?.ids || scope.ids.length < 2) {
-        throw new Error("安全保护：无法确认该目录的父目录，已停止删除文件夹");
+      if (!force) {
+        if (typeof confirmDelete === "function") {
+          const confirmed = await confirmDelete(info);
+          if (!confirmed) return { cancelled: true, inspection: info };
+        } else {
+          if (info.isMarkedShared) {
+            throw new Error("安全保护：该目录已标记为共享/混放目录，禁止整目录删除，请改用“删除文件”");
+          }
+          if (info.hasForeign) {
+            req115.archiveSharedSource?.(info.cid, true);
+            throw new Error("安全保护：该目录包含其他影片，禁止整目录删除，请改用“删除文件”");
+          }
+        }
       }
-      const parentCid = String(scope.ids.at(-2) || "");
-      if (!parentCid) throw new Error("安全保护：无法确认父目录 ID，已停止删除文件夹");
-      const rootName = req115.archiveName(tree.root.path.at(-1));
-      const parentName = req115.archiveName(tree.root.path.at(-2));
-      const code = details?.code || "";
-      if (/^(?:根目录|网盘|115|演员|番号|云下载|115闪推)$/i.test(rootName)
-        || /合集|合辑|混放|作品集|收藏|(?:^|\W)(?:collection|downloads?|actors?|movies)(?:$|\W)/i.test(rootName)
-        || (/^(?:演员|番号)$/i.test(parentName) && (!code || !req115.archiveMatchesCode(rootName, code)))) {
-        throw new Error(`安全保护：目录“${rootName}”属于系统或共享容器目录，禁止整目录删除，请改用“删除文件”`);
-      }
-      if (req115.archiveSharedSource?.(cid)) {
-        throw new Error("安全保护：该目录已标记为共享/混放目录，禁止整目录删除，请改用“删除文件”");
-      }
-      const selectedFids = new Set(videos.map((video) => String(video.fid)));
-      const hasForeignFile = tree.files.some((entry) => {
-        if (selectedFids.has(String(entry.fid))) return false;
-        const name = req115.archiveName(entry);
-        if (code && req115.archiveHasForeignCode(name, code)) return true;
-        if (req115.archiveVideo(entry) && (!code || !req115.archiveMatchesCode(name, code))) return true;
-        return false;
-      });
-      const hasForeignSubfolder = [...tree.folders].some(([folderId, folder]) => folderId !== cid
-        && code && req115.archiveHasForeignCode(req115.archiveName(folder.path.at(-1)), code));
-      if (hasForeignFile || hasForeignSubfolder) {
-        req115.archiveSharedSource?.(cid, true);
-        throw new Error("安全保护：该目录包含其他影片，禁止整目录删除，请改用“删除文件”");
-      }
-      response = await req115.rbDelete([cid], parentCid);
-    } else {
-      const fids = videos.map((video) => video.fid).filter(Boolean);
-      if (!fids.length) throw new Error("未找到可删除的文件");
-      response = await req115.rbDelete(fids, file.cid);
+      response = await req115.rbDelete([info.targetCid], info.targetParentCid);
+      if (response?.state !== true && response?.state !== 1) throw this.requestError("删除失败", response);
+      info.deletedCids.forEach((deletedCid) => this.metadataCache.delete(String(deletedCid)));
+      return {
+        ...response,
+        deletedCid: info.targetCid,
+        deletedCids: info.deletedCids,
+        promotedOfflineWrapper: info.promotedOfflineWrapper,
+      };
     }
+
+    const fids = videos.map((video) => video.fid).filter(Boolean);
+    if (!fids.length) throw new Error("未找到可删除的文件");
+    response = await req115.rbDelete(fids, file.cid);
     if (response?.state !== true && response?.state !== 1) throw this.requestError("删除失败", response);
     this.metadataCache.delete(String(file.cid));
     return response;
@@ -772,8 +1175,26 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
           const cache = options.updateCache?.("cover", item, { hasCover: true, coverError: "" });
           options.syncCache?.("cover", cache);
         } else if (action === "delv" || action === "delf") {
-          await this.deleteMatched({ req115, item, action, details, queueOptions });
-          const cache = options.removeFromCache?.(item, action);
+          let deleteResult;
+          if (action === "delf") {
+            btn.textContent = "检查目录..";
+            const inspection = await this.inspectFolderDelete({ req115, item, details });
+            const confirmFn = typeof options.confirmDelete === "function"
+              ? options.confirmDelete
+              : (info) => this.confirmFolderDelete(info);
+            btn.textContent = "等待确认..";
+            const confirmed = await confirmFn(inspection);
+            if (!confirmed) {
+              btn.textContent = restoreText;
+              return;
+            }
+            btn.textContent = "执行中..";
+            deleteResult = await this.deleteMatched({ req115, item, action, details, queueOptions, force: true, inspection });
+          } else {
+            deleteResult = await this.deleteMatched({ req115, item, action, details, queueOptions });
+          }
+          const deletedCids = deleteResult?.deletedCids || [item.cid];
+          const cache = options.removeFromCache?.(item, action, deletedCids);
           // Detail views run in the quick-view iframe.  Send the exact
           // post-delete cache snapshot back to the source card instead of
           // waiting for a new 115 search (which can briefly return deleted
@@ -781,8 +1202,9 @@ window.JavPackMatch115Console = class JavPackMatch115Console {
           options.syncCache?.("delete", cache);
           if (action === "delf") {
             // 删除文件夹会同时删除该目录下的所有匹配项；同步移除整组行，避免只消失当前行而显示旧结果。
+            const removedCids = new Set(deletedCids.map((id) => String(id)).filter(Boolean));
             root.querySelectorAll(".zymatch-item").forEach((node) => {
-              if (String(node.dataset.cid) === String(item.cid)) node.remove();
+              if (removedCids.has(String(node.dataset.cid))) node.remove();
             });
           } else {
             btn.closest(".zymatch-item")?.remove();
