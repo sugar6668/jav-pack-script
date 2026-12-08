@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.match115
 // @namespace       JavDB.match115@blc
-// @version         0.0.52
+// @version         0.0.53
 // @author          blc
 // @description     115 网盘匹配
 // @match           https://javdb.com/*
@@ -190,14 +190,19 @@ const searchMatchVideos = async (searchValue, { manual = false, signal } = {}) =
 };
 
 const isAutoMatchEnabled = () => GM_getValue(AUTO_MATCH_STORAGE_KEY, false) === true;
+const syncAutoMatchState = (enabled = isAutoMatchEnabled()) => {
+  if (document.documentElement?.dataset) document.documentElement.dataset.autoMatchEnabled = enabled ? "1" : "0";
+};
 
 const setAutoMatchEnabled = (enabled) => {
   const value = Boolean(enabled);
   GM_setValue(AUTO_MATCH_STORAGE_KEY, value);
+  syncAutoMatchState(value);
   window.dispatchEvent(new CustomEvent(AUTO_MATCH_EVENT, { detail: { enabled: value } }));
   if (!value) window.dispatchEvent(new CustomEvent(RECHECK_STATUS_EVENT, { detail: { status: "idle" } }));
   return value;
 };
+syncAutoMatchState();
 
 const initAutoMatchToggle = () => {
   if (document.querySelector(".x-auto-match-trigger")) return true;
@@ -918,15 +923,32 @@ const getPageDetails = (dom = document) => {
   // the current page from the matching queue's point of view. This checks
   // CSS/layout visibility rather than viewport intersection, so cards below
   // the fold remain eligible when they are actually displayed.
+  // Cards hidden *only* by actor matched-only mode remain eligible for auto
+  // matching and rechecking so matches can still be discovered and revealed.
+  const isHiddenByMatchOnlyFilter = (card) => {
+    const root = document.documentElement;
+    if (!root?.classList.contains("x-actor-matched-only")) return false;
+    if (card.hidden || card.classList.contains("is-hidden") || card.style?.display === "none") return false;
+    if (card.classList.contains("x-purify-keyword-hidden") || card.dataset.purifyKeywordHidden === "1") return false;
+    if (root.classList.contains("x-score-filter-active") && card.classList.contains("x-score-filtered")) return false;
+    if (root.classList.contains("x-purify-filter-active") && card.classList.contains("x-purify-keyword-match")) return false;
+    if (root.classList.contains("x-manual-block-filter-active") && card.classList.contains("x-manual-blocked")) return false;
+    const tag = card.querySelector(`.${TARGET_CLASS}`);
+    return !tag || tag.classList.contains("is-normal") || tag.classList.contains("is-unknown");
+  };
   const isDisplayedMovieCard = (node) => {
     if (!(node instanceof Element)) return false;
     const card = node.matches(MOVIE_SELECTOR) ? node : node.closest(MOVIE_SELECTOR);
     if (!card?.isConnected) return false;
-    if (card.hidden || card.classList.contains("x-purify-keyword-hidden") || card.dataset.purifyKeywordHidden === "1") return false;
+    if (card.hidden || card.classList.contains("is-hidden") || card.classList.contains("x-purify-keyword-hidden") || card.dataset.purifyKeywordHidden === "1") return false;
     for (let current = card; current; current = current.parentElement) {
       if (current.hidden) return false;
       const style = window.getComputedStyle(current);
-      if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
+      if (style.visibility === "hidden" || style.visibility === "collapse") return false;
+      if (style.display === "none") {
+        if (current === card && isHiddenByMatchOnlyFilter(card)) continue;
+        return false;
+      }
     }
     return true;
   };
@@ -1166,7 +1188,12 @@ const getPageDetails = (dom = document) => {
       const card = it.target.closest(MOVIE_SELECTOR);
       delete card?.dataset.matchPending;
       if (it.recheck) delete card?.dataset.recheckSession;
-      if (it.recheck || it.auto) renderUnknown(it);
+      if (it.recheck || it.auto) {
+        const record = MatchCache.getRecord(it.code) ?? MatchCache.getRecord(it.prefix);
+        if (record?.phase === "metadata") renderMetadataPending(it);
+        else if (record?.data) matchAfter(it, record.data);
+        else renderUnknown(it);
+      }
       settleItem(it);
     };
     const cancelHiddenAutoItem = (it) => {
@@ -1309,31 +1336,42 @@ const getPageDetails = (dom = document) => {
       match();
     };
     const dispatch = (node, { force = false, cacheOnly = false, auto = false, recheck = false, onSettled = null } = {}) => {
-      if (auto && !isAutoMatchEnabled()) return;
-      if (auto && !isDisplayedMovieCard(node)) return;
+      const drop = ({ resetRecheck = false } = {}) => {
+        if (resetRecheck && recheck) delete node?.dataset?.recheckSession;
+        onSettled?.();
+      };
+      if (auto && !isAutoMatchEnabled()) return drop({ resetRecheck: true });
+      if (auto && !isDisplayedMovieCard(node)) return drop({ resetRecheck: true });
       const details = before?.(node);
-      if (!details) return;
-      if (details.target.dataset.manualMatchPending) return;
+      if (!details) return drop();
+      if (details.target.dataset.manualMatchPending) return drop();
       const { code, prefix, searchKey } = details;
       const record = MatchCache.getRecord(code) ?? MatchCache.getRecord(prefix);
       const recheckLegacyEmpty = auto && record?.needsRecheck === true;
       const refreshStoredResult = force || recheck || recheckLegacyEmpty;
-      if (cacheOnly && record?.data) return after?.(details, record.data);
+      if (cacheOnly && record?.data) {
+        after?.(details, record.data);
+        return drop();
+      }
       // `force` is the explicit recovery path used by right-click refresh and
       // the adjacent rematch button.  It must be allowed to replace a stale
       // pending flag; otherwise the later reset below is unreachable and the
       // card stays on "匹配中" forever.
-      if ((!force && node.dataset.matchPending === "1") || (node.dataset.matchResolved === "1" && !refreshStoredResult)) return;
+      if ((!force && node.dataset.matchPending === "1") || (node.dataset.matchResolved === "1" && !refreshStoredResult)) return drop();
       if (record?.phase === "metadata" && !refreshStoredResult) {
         renderMetadataPending(details);
-        if (!auto) return;
+        if (!auto) return drop();
         const it = { ...details, force, auto, recheck, onSettled, lane: laneOf({ auto, recheck }), settled: false, cancelled: false };
         node.dataset.matchPending = "1";
         trackQueued(it);
+        trackProbe(it);
         enqueueMetadata(it, record.data.filter((file) => it.regex.test(file.n)), true);
         return;
       }
-      if (record?.data && !refreshStoredResult) return after?.(details, record.data);
+      if (record?.data && !refreshStoredResult) {
+        after?.(details, record.data);
+        return drop();
+      }
       if (refreshStoredResult) {
         delete node.dataset.matchPending;
         delete node.dataset.matchResolved;
@@ -1405,7 +1443,11 @@ const getPageDetails = (dom = document) => {
       emit("auto");
     };
     const enqueue = (nodeList, options = {}) => [...nodeList].forEach((node) => {
-      if (options.auto && !isDisplayedMovieCard(node)) return;
+      if (options.auto && !isDisplayedMovieCard(node)) {
+        if (options.recheck) delete node?.dataset?.recheckSession;
+        options.onSettled?.();
+        return;
+      }
       const { force = false, immediate = false } = options;
       if (force || immediate || document.documentElement.classList.contains("x-actor-matched-only")) {
         requestAnimationFrame(() => dispatch(node, options));
@@ -1537,9 +1579,13 @@ const getPageDetails = (dom = document) => {
     });
     if (!cards.length) return;
     cards.forEach(hydrateMatchCard);
-    const displayedCards = cards.filter(isDisplayedMovieCard);
-    collectRecheckCards(displayedCards);
-    if (isAutoMatchEnabled()) matchQueue(displayedCards, { auto: true, immediate: true });
+    const queueIncoming = () => {
+      const displayedCards = cards.filter(isDisplayedMovieCard);
+      collectRecheckCards(displayedCards);
+      if (isAutoMatchEnabled()) matchQueue(displayedCards, { auto: true, immediate: true });
+    };
+    if (typeof queueMicrotask === "function") queueMicrotask(queueIncoming);
+    else Promise.resolve().then(queueIncoming);
   };
   window.addEventListener("JavDB.scroll", ({ detail }) => {
     // The mutation observer is the durable fallback; the card flags in the
@@ -1559,7 +1605,13 @@ const getPageDetails = (dom = document) => {
     const changed = records.some(({ target, oldValue }) => {
       if (target !== root) return false;
       const oldClasses = new Set(String(oldValue || "").split(/\s+/).filter(Boolean));
-      return ["x-score-filter-active", "x-actor-matched-only"].some((name) => oldClasses.has(name) !== root.classList.contains(name));
+      return [
+        "x-score-filter-active",
+        "x-purify-filter-active",
+        "x-manual-block-filter-active",
+        "x-filter-review-active",
+        "x-actor-matched-only",
+      ].some((name) => oldClasses.has(name) !== root.classList.contains(name));
     });
     if (changed) scheduleDisplayedAutoCards();
   }).observe(document.documentElement, { attributes: true, attributeFilter: ["class"], attributeOldValue: true });

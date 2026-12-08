@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.filter
 // @namespace       JavDB.filter@blc
-// @version         0.0.21
+// @version         0.0.22
 // @author          blc
 // @description     评分筛选与性癖净化
 // @match           https://javdb.com/*
@@ -198,7 +198,7 @@
   const getCardTitle = (titleNode) => {
     if (!titleNode) return "";
     const clone = titleNode.cloneNode(true);
-    clone.querySelector("strong")?.remove();
+    clone.querySelectorAll("strong, .x-match, .x-match-force, .rk-fetch-state").forEach((node) => node.remove());
     return clone.textContent.trim();
   };
   const getCardTags = (item) => [...item.querySelectorAll(".tags a, .tags .tag")]
@@ -358,24 +358,26 @@
     refreshKeywordConfig();
     processCards(document.querySelectorAll(".movie-list .item"));
     updateReviewToggle();
+    queueMoreActorWorksIfNeeded();
     queueVisibilityChanged();
   };
 
   const observeIncomingMovieCards = () => {
-    const movieList = document.querySelector(".movie-list");
-    if (!movieList) return;
+    if (!document.body) return;
 
     new MutationObserver((mutations) => {
-      const incoming = mutations.flatMap(({ addedNodes }) => [...addedNodes].flatMap((node) => {
-        if (!(node instanceof Element)) return [];
-        if (node.matches(".item")) return [node];
-        return [...node.querySelectorAll(".item")];
+      const incoming = new Set();
+      mutations.forEach(({ addedNodes }) => addedNodes.forEach((node) => {
+        if (!(node instanceof Element)) return;
+        if (node.matches(".item") && node.closest(".movie-list")) incoming.add(node);
+        else if (node.matches(".movie-list")) node.querySelectorAll(".item").forEach((item) => incoming.add(item));
+        else if (node.childElementCount) node.querySelectorAll(".movie-list .item").forEach((item) => incoming.add(item));
       }));
-      if (!incoming.length) return;
+      if (!incoming.size) return;
       processCards(incoming);
       updateReviewToggle();
       queueMoreActorWorksIfNeeded();
-    }).observe(movieList, { childList: true });
+    }).observe(document.body, { childList: true, subtree: true });
   };
 
   const applyScoreMaskVisibility = (next = scoreConfig) => {
@@ -390,6 +392,7 @@
       scoreRefreshQueued = false;
       processCards(document.querySelectorAll(".movie-list .item"));
       updateReviewToggle();
+      queueMoreActorWorksIfNeeded();
       queueVisibilityChanged();
     });
   };
@@ -401,8 +404,10 @@
 
   const filterStyle = document.createElement("style");
   filterStyle.textContent = `
+    html.x-score-filter-active .movie-list .item.x-score-filtered { display: none !important; }
     html.x-purify-filter-active .movie-list .item.x-purify-keyword-match { display: none !important; }
     html.x-manual-block-filter-active .movie-list .item.x-manual-blocked { display: none !important; }
+    html.x-actor-matched-only .movie-list .item:not(:has(.x-match:not(.is-normal):not(.is-unknown))) { display: none !important; }
     .x-score-mask-low::after { opacity: var(--x-score-low-mask-opacity, .9) !important; }
     .x-score-mask-weak::after { opacity: var(--x-score-weak-mask-opacity, .7) !important; }
     html:not(.x-score-filter-active) .x-score-mask-low::after,
@@ -666,6 +671,25 @@
   };
 
   const isActorWorksPage = () => location.pathname.startsWith("/actors/");
+  const MATCHED_TAG_SELECTOR = ".x-match:not(.is-normal):not(.is-unknown)";
+  const AUTO_MATCH_EVENT = "JavDB.match115.autoMatchChanged";
+  const isAutoMatchActive = () => (
+    document.documentElement.dataset.autoMatchEnabled === "1"
+    || Boolean(document.querySelector(".x-auto-match-trigger.is-active"))
+  );
+  const isSearchFailedCard = (item) => {
+    const tag = item.querySelector(".x-match");
+    return Boolean(tag?.classList.contains("is-unknown") && tag.textContent.trim() === "\u5339\u914d\u5931\u8d25");
+  };
+  const isCardMatchPending = (item) => {
+    const tag = item.querySelector(".x-match");
+    if (!tag) return true;
+    if (item.dataset.matchPending === "1" || item.querySelector(".video-title")?.dataset.manualMatchPending) return true;
+    const text = tag.textContent.trim();
+    if (tag.classList.contains("is-normal") && text === "\u5339\u914d\u4e2d") return true;
+    if (isAutoMatchActive() && tag.classList.contains("is-unknown") && text !== "\u5339\u914d\u5931\u8d25") return true;
+    return false;
+  };
 
   const updateActorMatchToggle = () => {
     const button = document.getElementById(ACTOR_MATCH_TOGGLE_ID);
@@ -676,47 +700,77 @@
     button.setAttribute("aria-pressed", String(actorMatchedOnly));
   };
 
-  const requestNextActorWorksPage = () => {
+  const requestNextActorWorksPage = ({ fromScroll = false } = {}) => {
     if (!actorMatchedOnly || !isActorWorksPage() || actorMatchLoadQueued) return;
 
     const loadButton = document.querySelector(".x-load");
     if (!loadButton || /\u6682\u65e0\u66f4\u591a/.test(loadButton.textContent)) return;
-    if (loadButton.classList.contains("is-loading") || loadButton.disabled) {
+    if (loadButton.classList.contains("is-loading")) {
+      if (fromScroll) return;
       actorMatchLoadQueued = true;
       setTimeout(() => {
         actorMatchLoadQueued = false;
-        requestNextActorWorksPage();
+        queueMoreActorWorksIfNeeded();
       }, 100);
       return;
     }
+    if (loadButton.disabled) return;
     actorMatchLoadQueued = true;
+    const beforeCount = document.querySelectorAll(".movie-list .item").length;
     requestAnimationFrame(() => {
-      loadButton.click();
-      // Hold the gate until JavDB.scroll has finished its asynchronous fetch;
-      // wheel/scroll events otherwise enqueue duplicate page requests.
-      const release = () => {
-        if (loadButton.classList.contains("is-loading")) return setTimeout(release, 50);
+      if (
+        !actorMatchedOnly
+        || !isActorWorksPage()
+        || !loadButton.isConnected
+        || loadButton.disabled
+        || loadButton.classList.contains("is-loading")
+        || /\u6682\u65e0\u66f4\u591a/.test(loadButton.textContent)
+      ) {
         actorMatchLoadQueued = false;
-        queueMoreActorWorksIfNeeded();
+        return;
+      }
+      loadButton.click();
+      // Hold the gate until JavDB.scroll / actorMagnetSort has finished its
+      // asynchronous fetch; wheel/scroll events otherwise enqueue duplicate
+      // page requests. Only auto-continue when new cards were actually added.
+      const release = () => {
+        if (loadButton.isConnected && loadButton.classList.contains("is-loading")) return setTimeout(release, 50);
+        actorMatchLoadQueued = false;
+        if (document.querySelectorAll(".movie-list .item").length > beforeCount) {
+          queueMoreActorWorksIfNeeded();
+        }
       };
       setTimeout(release, 0);
     });
   };
 
+  const isMatchableCard = (item) => (
+    !item.hidden
+    && !item.classList.contains("is-hidden")
+    && item.style?.display !== "none"
+    && Boolean(item.querySelector(".video-title strong")?.textContent.trim())
+  );
   const queueMoreActorWorksIfNeeded = () => {
     if (!actorMatchedOnly || !isActorWorksPage()) return;
 
-    const items = [...document.querySelectorAll(".movie-list .item")].filter((item) => !isCardHiddenByActiveFilter(item));
-    const allItemsProcessed = items.length && items.every((item) => item.querySelector(".x-match"));
-    const hasMatchedItems = items.some((item) => item.querySelector(".x-match:not(.is-normal)"));
-    if (!allItemsProcessed || hasMatchedItems) return;
+    const allItems = [...document.querySelectorAll(".movie-list .item")].filter(isMatchableCard);
+    if (!allItems.length) return;
+    const items = allItems.filter((item) => !isCardHiddenByActiveFilter(item));
+    if (!items.length) {
+      if (allItems.some((item) => item.querySelector(".x-match"))) requestNextActorWorksPage();
+      return;
+    }
+    const hasMatchedItems = items.some((item) => item.querySelector(MATCHED_TAG_SELECTOR));
+    if (hasMatchedItems || items.some(isCardMatchPending)) return;
+    const failedCount = items.filter(isSearchFailedCard).length;
+    if (failedCount === items.length || (failedCount >= 3 && failedCount * 2 >= items.length)) return;
     requestNextActorWorksPage();
   };
 
   const loadMoreActorWorksAtPageEnd = () => {
     if (!actorMatchedOnly || !isActorWorksPage()) return;
     const pageEnd = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
-    if (window.scrollY + window.innerHeight >= pageEnd - 300) requestNextActorWorksPage();
+    if (window.scrollY + window.innerHeight >= pageEnd - 300) requestNextActorWorksPage({ fromScroll: true });
   };
 
   const setActorMatchedOnly = (enabled) => {
@@ -785,6 +839,7 @@
       processCards([item]);
       updateReviewToggle();
       updateManualBlocksToggle();
+      queueMoreActorWorksIfNeeded();
       queueVisibilityChanged();
       closeBlockMenu();
     });
@@ -814,12 +869,27 @@
   });
   if (isActorWorksPage()) {
     new MutationObserver((mutations) => {
-      if (mutations.some(({ type, target }) => type === "childList" || target.classList?.contains("x-match"))) {
+      if (mutations.some(({ type, target }) => (
+        type === "childList"
+        || target.classList?.contains("x-match")
+        || target.matches?.(".movie-list .item")
+      ))) {
         queueMoreActorWorksIfNeeded();
       }
-    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+    }).observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "data-match-pending", "data-match-resolved"],
+    });
+    window.addEventListener(AUTO_MATCH_EVENT, queueMoreActorWorksIfNeeded);
   }
   window.addEventListener("scroll", loadMoreActorWorksAtPageEnd, { passive: true });
+  window.addEventListener("wheel", (event) => {
+    if (event.deltaY <= 0 || !actorMatchedOnly || !isActorWorksPage()) return;
+    if (event.target instanceof Element && event.target.closest(".modal, [role='dialog'], .x-qv-overlay, .pdb-sub-overlay, .rk-panel")) return;
+    loadMoreActorWorksAtPageEnd();
+  }, { passive: true });
   document.addEventListener("contextmenu", (event) => {
     if (event.target.closest(".x-match, .x-match-force")) return;
     const item = event.target.closest(".movie-list .item");

@@ -506,7 +506,7 @@ html:not(.x-score-filter-active) {
 
 
 /* JavDB.filter: actor works may be narrowed to cards matched by JavDB.match115. */
-html.x-actor-matched-only .movie-list .item:not(:has(.x-match:not(.is-normal))) {
+html.x-actor-matched-only .movie-list .item:not(:has(.x-match:not(.is-normal, .is-unknown))) {
   display: none !important;
 }
 

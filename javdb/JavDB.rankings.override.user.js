@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.rankings.override
 // @namespace       JavDB.rankings.override.local
-// @version         0.1.10
+// @version         0.1.11
 // @description     添加独立榜单入口，以默认样式展示榜单，并支持 match115 匹配
 // @match           https://javdb.com/*
 // @icon            https://javdb.com/favicon.ico
@@ -434,12 +434,12 @@ function ensureRankStyles() {
   box-shadow: 0 6px 18px rgba(10,10,10,.09);
   transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease;
 }
-#x-rankings-override-page .movie-list .item:hover:not(:has(.x-match:not(.is-normal))):not(.x-multi-matched) {
+#x-rankings-override-page .movie-list .item:hover:not(:has(.x-match:not(.is-normal, .is-unknown, .is-metadata-pending))):not(.x-multi-matched) {
   transform: translateY(-3px);
   border-color: color-mix(in srgb, var(--link, #3273dc) 35%, transparent);
   box-shadow: 0 12px 28px rgba(10,10,10,.16);
 }
-#x-rankings-override-page .movie-list .item:has(.x-match:not(.is-normal)):not(.x-multi-matched) {
+#x-rankings-override-page .movie-list .item:has(.x-match:not(.is-normal, .is-unknown, .is-metadata-pending)):not(.x-multi-matched) {
   border-style: solid;
   border-width: .375rem;
   border-radius: var(--x-layout-match-radius);
@@ -448,6 +448,8 @@ function ensureRankStyles() {
 #x-rankings-override-page .movie-list .item:has(.x-match.is-info):not(.x-multi-matched) { border-color: var(--x-info-bd); }
 #x-rankings-override-page .movie-list .item:has(.x-match.is-warning):not(.x-multi-matched) { border-color: var(--x-warning-bd); }
 #x-rankings-override-page .movie-list .item:has(.x-match.is-danger):not(.x-multi-matched) { border-color: var(--x-danger-bd); }
+#x-rankings-override-page .movie-list .item:has(.x-match.is-leak):not(.x-multi-matched) { border-color: var(--x-leak-bd); }
+#x-rankings-override-page .movie-list .item:has(.x-match.is-leak-zh):not(.x-multi-matched) { border-color: var(--x-leak-zh-bd); }
 #x-rankings-override-page .movie-list .item.x-multi-matched {
   /* The gradient frame has the same 0.375rem thickness as a single-color match. */
   border-color: transparent;
