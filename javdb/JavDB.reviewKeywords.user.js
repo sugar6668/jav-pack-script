@@ -1,16 +1,12 @@
 // ==UserScript==
 // @name            JavDB.reviewKeywords
 // @namespace       JavDB.reviewKeywords.local
-// @version         0.6.3
+// @version         0.6.4
 // @description     单片与批量短评筛选，识别 ed2k/magnet 资源，联动 offline115 归档，支持增量缓存和 TXT 导出。
 // @match           https://javdb.com/*
 // @icon            https://javdb.com/favicon.ico
-// @require         https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/libs/JavPack.Req.lib.js
-// @require         https://raw.githubusercontent.com/sugar6668/jav-pack-script/refs/heads/main/libs/JavPack.ReqDB.lib.js
-// @connect         jdforrepam.com
 // @run-at          document-end
 // @noframes
-// @grant           GM_xmlhttpRequest
 // @grant           GM_getValue
 // @grant           GM_setValue
 // @grant           GM_addStyle
@@ -21,10 +17,59 @@
   "use strict";
   if (window.self !== window.top) return;
 
-  // API 域名变动时，同步修改此处和上面的 @connect。
-  const API_ORIGIN = "https://jdforrepam.com";
+  // 网站短评标签使用 lastest（站点原拼写）。两份独立安装的脚本保持一致。
+  const readReviewPage = async (id, page, signal) => {
+    const fail = (message) => { throw Object.assign(new Error(message), { fatal: true }); };
+    if (!/^[a-zA-Z0-9]+$/.test(id)) fail("作品 ID 无效");
+    const path = '/v/' + id + '/reviews/lastest';
+    const url = new URL(path, location.origin);
+    if (page > 1) url.searchParams.set("page", page);
+    const response = await fetch(url.href, {
+      credentials: "same-origin", mode: "same-origin", cache: "no-store",
+      headers: { Accept: "text/html" },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+    });
+    if (!response.ok) fail("网页短评请求失败，HTTP " + response.status);
+    const html = await response.text();
+    if (/\/login(?:[/?#]|$)/.test(response.url) || /^\s*window\.openAuthModal/.test(html)) fail("请先登录 JavDB，再重新获取短评");
+    const root = document.createElement("template");
+    root.innerHTML = html;
+    const doc = root.content;
+    const items = [...doc.querySelectorAll("dl.review-items > dt.review-item")];
+    if (!items.length) {
+      if (doc.querySelector('[data-auth-open="signin"], form[action="/login"]')) fail("请先登录 JavDB，再重新获取短评");
+      const message = doc.querySelector(".message-body")?.textContent.trim() || "";
+      if (page !== 1 || (!doc.querySelector("dl.review-items:empty") && !/^(?:暫無|暂无|還沒有|还没有|尚無|尚无|沒有|没有)(?:任何)?(?:短評|短评|評論|评论|資料|数据)/.test(message))) {
+        fail("网页未返回可识别的短评，请检查登录、验证或访问权限");
+      }
+    }
+    const rows = items.map(item => {
+      const title = item.querySelector(".review-title")?.cloneNode(true);
+      const body = item.querySelector(".content");
+      if (!body || !title) fail("网页短评结构已变化");
+      title.querySelectorAll(".report, .likes, .score-stars, .time").forEach(el => el.remove());
+      body.querySelectorAll("br").forEach(el => el.replaceWith("\n"));
+      body.querySelectorAll("p").forEach(el => el.append("\n"));
+      body.querySelectorAll('a[href]').forEach(a => {
+        const href = a.getAttribute("href");
+        if (/^(magnet:\?|ed2k:\/\/)/i.test(href)) a.textContent = href;
+      });
+      return {
+        id: item.id.replace(/^review-item-/, "") || undefined,
+        username: title.textContent.trim(), content: body.textContent.trim(),
+        created_at: item.querySelector(".time")?.textContent.trim() || "",
+        likes_count: Number(item.querySelector(".likes-count")?.textContent) || 0,
+        score: item.querySelectorAll(".score-stars .icon-star:not(.gray)").length,
+      };
+    });
+    const next = doc.querySelector('a[rel="next"][href], a.pagination-next[href]');
+    if (next) {
+      const target = new URL(next.getAttribute("href"), url);
+      if (target.origin !== url.origin || target.pathname !== path || Number(target.searchParams.get("page")) !== page + 1 || !rows.length) fail("短评分页链接异常");
+    }
+    return { rows, hasNext: Boolean(next) };
+  };
   const CACHE_PREFIX = "JavDB.reviewKeywords.cache.v1.";
-  const PAGE_SIZE = 100;
   const REQUEST_GAP = 1000;
   const CARD_SELECTOR = ".movie-list .item";
   const cacheMemo = new Map();
@@ -638,56 +683,9 @@
       await delay(nextRequestAt - Date.now(), signal);
       if (signal.aborted) throw abortError();
       nextRequestAt = Date.now() + REQUEST_GAP;
-      const signature = ReqDB.signature();
-      if (!signature) throw apiError("无法生成短评请求签名", true);
-      const params = new URLSearchParams({ sort_by: "hotly", page, limit: PAGE_SIZE });
-
-      return new Promise((resolve, reject) => {
-        let handle;
-        let settled = false;
-        const finish = (callback, value) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener("abort", cancel);
-          callback(value);
-        };
-        const cancel = () => {
-          finish(reject, abortError());
-          handle?.abort();
-        };
-        signal.addEventListener("abort", cancel, { once: true });
-        if (signal.aborted) return cancel();
-
-        try {
-          handle = GM_xmlhttpRequest({
-            method: "GET",
-            url: `${API_ORIGIN}/api/v1/movies/${encodeURIComponent(id)}/reviews?${params}`,
-            headers: { jdsignature: signature, accept: "application/json" },
-            timeout: 15000,
-            onload: (response) => {
-              try {
-                if (response.status < 200 || response.status >= 300) {
-                  throw apiError(`短评接口 HTTP ${response.status}`, [401, 403, 429].includes(response.status));
-                }
-                let body;
-                try { body = JSON.parse(response.responseText); }
-                catch { throw apiError("短评接口返回了非 JSON 内容，可能需要验证或接口已变更", true); }
-                if (!body || typeof body !== "object") throw apiError("短评响应格式异常", true);
-                if (body.success === false || body.success === 0 || body.success === "0" || body.action) {
-                  throw apiError(`短评接口拒绝请求：${body.message || body.action || "未知原因"}`, true);
-                }
-                const reviews = body.data?.reviews ?? body.reviews;
-                if (!Array.isArray(reviews)) throw apiError("响应中没有有效的短评列表", true);
-                finish(resolve, reviews);
-              } catch (error) { finish(reject, error); }
-            },
-            onerror: () => finish(reject, apiError("短评网络请求失败")),
-            ontimeout: () => finish(reject, apiError("短评请求超时")),
-            onabort: () => finish(reject, abortError()),
-          });
-        } catch (error) { finish(reject, error); }
-      });
+      return readReviewPage(id, page, signal);
     };
+
     const requestPage = (id, page, signal) => {
       const queued = requestQueue.then(() => performRequestPage(id, page, signal));
       requestQueue = queued.catch(() => {});
@@ -1082,17 +1080,9 @@
       for (let page = 1; page <= maxPages; page++) {
         record.note = `正在读取第 ${page} 页…`;
         renderRecord(record);
-        const rows = await requestPage(record.movie.id, page, signal);
+        const { rows, hasNext } = await requestPage(record.movie.id, page, signal);
         if (signal.aborted) throw abortError();
         record.pages++;
-        if (!rows.length) {
-          record.state = "complete";
-          record.reason = "end";
-          record.checkedAt = Date.now();
-          record.note = `本次读取到末页，新增 ${record.newCount} 条；历史评论保留在累计缓存中。`;
-          persistRecord(record);
-          return;
-        }
         let added = 0;
         for (const review of rows) {
           if (!review || typeof review !== "object") continue;
@@ -1111,9 +1101,17 @@
           }
           added++;
         }
-        if (!added) {
+        if (rows.length && !added) {
           record.reason = "duplicate";
           record.note = "接口返回了重复页，已停止；结果可能不完整，下次增量获取会重试。";
+          persistRecord(record);
+          return;
+        }
+        if (!hasNext) {
+          record.state = "complete";
+          record.reason = "end";
+          record.checkedAt = Date.now();
+          record.note = `本次读取到末页，新增 ${record.newCount} 条；历史评论保留在累计缓存中。`;
           persistRecord(record);
           return;
         }
@@ -1419,7 +1417,7 @@
                 <div class="menu settings-menu rk-settings-menu" hidden>
                   <div class="menu-title">获取与筛选设置</div>
                   <label class="setting-row"><span>关键词匹配</span><select class="rk-mode"><option value="any">包含任意词</option><option value="all">包含所有词</option></select></label>
-                  <label class="setting-row"><span>每片最多页数</span><input class="rk-pages" type="number" min="1" max="20" value="3"></label>
+                  <label class="setting-row"><span>每片最多页数（每页约 10 条）</span><input class="rk-pages" type="number" min="1" max="20" value="3"></label>
                   <label class="setting-row"><span>缓存更新间隔</span><select class="rk-refresh-age"><option value="0">每次检查</option><option value="6">6 小时</option><option value="24">24 小时</option><option value="72">3 天</option><option value="168">7 天</option></select></label>
                   <label class="setting-check rk-follow-label"><input type="checkbox" class="rk-follow" checked><span>跟随滚动加载的新影片</span></label>
                   <div class="menu-divider"></div><button type="button" class="btn quiet menu-action rk-local">仅重筛缓存</button><button type="button" class="btn quiet menu-action rk-force">强制更新列表</button>
