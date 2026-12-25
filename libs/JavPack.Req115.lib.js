@@ -1021,8 +1021,26 @@ class Req115 extends Drive115 {
 // BEGIN SAFE115_ARCHIVE_V1
 const create115SafeArchive = (Base) => class Safe115Archive extends Base {
   static SAFE_ARCHIVE_VERSION = "2026-10-27.1";
-  static ARCHIVE_CODE_VERSION = "2026-11-03.1";
+  static ARCHIVE_CODE_VERSION = "2026-12-25.1";
   static ARCHIVE_CLEANUP_VERSION = "2026-11-30.4";
+  static ARCHIVE_NUMERIC_PREFIX_ALIASES = Object.freeze({
+    GANA: "200",
+    SCUTE: "229",
+    ORE: "230",
+    OREC: "230",
+    ORETD: "230",
+    LUXU: "259",
+    ARA: "261",
+    DCV: "277",
+    MIUM: "300",
+    MAAN: "300",
+    NTK: "300",
+    KNB: "336",
+    JAC: "390",
+    HOI: "420",
+    STH: "420",
+    MFC: "435",
+  });
   static ARCHIVE_VIDEO_EXTENSION = /\.(?:mp4|mkv|avi|wmv|mov|flv|ts|m2ts|mts|m4v|webm|rmvb|rm|mpg|mpeg|vob|ogv|3gp|3g2|asf|f4v|m2v)$/i;
   static ARCHIVE_SUBTITLE_EXTENSION = /\.(?:srt|ass|ssa|vtt|sub|idx|sup|smi|sami|scc|ttml|dfxp)$/i;
   static ARCHIVE_MEDIA_PROTECTED_EXTENSION = /\.(?:iso|img|cue|ifo|bup|mpls|bdmv|clpi|flac|wav|mka|dts|ac3|eac3|aac|m4a|mp3)$/i;
@@ -1059,10 +1077,15 @@ const create115SafeArchive = (Base) => class Safe115Archive extends Base {
     const text = this.archiveText(code);
     if (!/^[A-Z0-9\s._-]+$/.test(text) || !/\d/.test(text)) return "";
     const sep = "[\\s._-]*";
-    // JavDB uses LUXU while release filenames also use the 259LUXU product code.
-    // Only this confirmed alias is optional; serial width and both boundaries stay exact.
-    const luxu = text.match(/^(?:259[\s._-]*)?LUXU[\s._-]*(\d+)$/);
-    if (luxu) return "(?<![A-Z0-9])(?:259" + sep + ")?LUXU" + sep + luxu[1] + "(?![A-Z0-9])";
+    // JavDB often omits known MGStage 3-digit studio prefixes while release filenames keep them.
+    // Only these confirmed studio prefixes are optional; serial width and both boundaries stay exact.
+    const alias = text.match(/^(?:(\d{3})[\s._-]*)?([A-Z]+)[\s._-]*(\d+)$/);
+    if (alias && Object.hasOwn(this.ARCHIVE_NUMERIC_PREFIX_ALIASES, alias[2])) {
+      const prefix = this.ARCHIVE_NUMERIC_PREFIX_ALIASES[alias[2]];
+      if (!alias[1] || alias[1] === prefix) {
+        return "(?<![A-Z0-9])(?:" + prefix + sep + ")?" + alias[2] + sep + alias[3] + "(?![A-Z0-9])";
+      }
+    }
     const parts = text.match(/[A-Z]+|\d+/g) || [];
     const pattern = /^FC2(?:[\s._-]*PPV)?[\s._-]*\d+$/.test(text)
       ? "FC2" + sep + "(?:PPV" + sep + ")?" + parts.at(-1)

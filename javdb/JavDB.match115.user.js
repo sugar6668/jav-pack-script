@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            JavDB.match115
 // @namespace       JavDB.match115@blc
-// @version         0.0.53
+// @version         0.0.54
 // @author          blc
 // @description     115 网盘匹配
 // @match           https://javdb.com/*
@@ -39,10 +39,30 @@
 // BEGIN MATCH115_ARCHIVE_COMPAT
 // Apply identifier and release-metadata fixes even with an older cached @require.
 // Missing safety helpers still fail the archive guard instead of weakening it.
+const MATCH_ARCHIVE_CODE_VERSION = "2026-12-25.1";
+const MATCH_ARCHIVE_NUMERIC_PREFIX_ALIASES = Object.freeze({
+  GANA: "200",
+  SCUTE: "229",
+  ORE: "230",
+  OREC: "230",
+  ORETD: "230",
+  LUXU: "259",
+  ARA: "261",
+  DCV: "277",
+  MIUM: "300",
+  MAAN: "300",
+  NTK: "300",
+  KNB: "336",
+  JAC: "390",
+  HOI: "420",
+  STH: "420",
+  MFC: "435",
+});
 const installMatchArchiveCodeAliases = (requester) => {
-  if (requester.ARCHIVE_CODE_VERSION === "2026-11-03.1" || typeof requester.archiveCodePattern !== "function") return requester;
+  if (requester.ARCHIVE_CODE_VERSION === MATCH_ARCHIVE_CODE_VERSION || typeof requester.archiveCodePattern !== "function") return requester;
   const originalPattern = requester.archiveCodePattern;
   const originalForeign = requester.archiveHasForeignCode;
+  requester.ARCHIVE_NUMERIC_PREFIX_ALIASES = MATCH_ARCHIVE_NUMERIC_PREFIX_ALIASES;
   requester.archiveReleaseText = function (value) {
     // Ignore only leading hostname watermarks and bounded VR resolution/index tags.
     return this.archiveText(value)
@@ -50,18 +70,23 @@ const installMatchArchiveCodeAliases = (requester) => {
       .replace(/(?<![A-Z0-9])VR[\s._-]+[248]K[\s._-]+\d{3}(?![A-Z0-9])/g, " ");
   };
   requester.archiveCodePattern = function (code) {
-    const luxu = this.archiveText(code).match(/^(?:259[\s._-]*)?LUXU[\s._-]*(\d+)$/);
-    return luxu ? "(?<![A-Z0-9])(?:259[\\s._-]*)?LUXU[\\s._-]*" + luxu[1] + "(?![A-Z0-9])"
-      : originalPattern.call(this, code);
+    const alias = this.archiveText(code).match(/^(?:(\d{3})[\s._-]*)?([A-Z]+)[\s._-]*(\d+)$/);
+    if (alias && Object.hasOwn(MATCH_ARCHIVE_NUMERIC_PREFIX_ALIASES, alias[2])) {
+      const prefix = MATCH_ARCHIVE_NUMERIC_PREFIX_ALIASES[alias[2]];
+      if (!alias[1] || alias[1] === prefix) {
+        return "(?<![A-Z0-9])(?:" + prefix + "[\\s._-]*)?" + alias[2] + "[\\s._-]*" + alias[3] + "(?![A-Z0-9])";
+      }
+    }
+    return originalPattern.call(this, code);
   };
   requester.archiveMatchesCode = function (name, code) {
     const pattern = this.archiveCodePattern(code);
     return Boolean(pattern && new RegExp(pattern).test(this.archiveReleaseText(name)));
   };
-  requester.archiveHasForeignCode = function (name, code) {
-    return originalForeign.call(this, this.archiveReleaseText(name), code);
+  requester.archiveHasForeignCode = function (name, code, options) {
+    return originalForeign.call(this, this.archiveReleaseText(name), code, options);
   };
-  requester.ARCHIVE_CODE_VERSION = "2026-11-03.1";
+  requester.ARCHIVE_CODE_VERSION = MATCH_ARCHIVE_CODE_VERSION;
   return requester;
 };
 
